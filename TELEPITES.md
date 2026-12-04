@@ -415,6 +415,18 @@ python bot.py
    (Több felhasználónál vesszővel: `123456789,987654321`.)
 4. Indítsd újra: `python bot.py`, majd írj neki egy kérdést. Az első válasz lassabb lehet, ha a modell még nincs betöltve.
 
+### Terminálos használat
+
+A Telegram bot helyett közvetlenül a terminálból is kérdezheted a modellt. Ugyanazt a `.env` beállítást, modellt, előzménykezelést és válaszstreamelést használja:
+
+```bash
+cd ~/local_llm/bot
+source .venv/bin/activate
+python terminal_bot.py
+```
+
+Írd be a kérdést, majd nyomj Entert. Parancsok: `/uj` törli az előzményeket, `/info` megmutatja a modell és az utolsó válasz adatait, `/kilep` kilép.
+
 ---
 
 ## 7. Automatikus indulás (systemd szolgáltatás)
