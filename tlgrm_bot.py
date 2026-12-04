@@ -127,6 +127,7 @@ async def ask_llm(chat_id: int, user_text: str, streamer: TelegramStreamer) -> s
     }
     if THINK in ("true", "false"):
         payload["think"] = THINK == "true"
+    show_thinking = THINK == "true"
     start = time.monotonic()
     first_token_at = None
     buf = ""
@@ -149,7 +150,7 @@ async def ask_llm(chat_id: int, user_text: str, streamer: TelegramStreamer) -> s
                 if "error" in chunk:
                     raise RuntimeError(chunk["error"])
                 msg = chunk.get("message", {})
-                if msg.get("thinking"):
+                if show_thinking and msg.get("thinking"):
                     thinking_tokens += 1
                     if not buf:
                         await streamer.update(f"🤔 gondolkodik… ({thinking_tokens} token)")
