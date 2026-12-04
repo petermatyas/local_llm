@@ -42,6 +42,10 @@ class Streamer(Protocol):
 
 def clean(text: str) -> str:
     """Gondolkodási blokk eltávolítása, ha mégis gondolkodó modell futna."""
+    think_start = text.rfind("<think>")
+    think_end = text.rfind("</think>")
+    if think_start > think_end:
+        text = text[:think_start]
     if "</think>" in text:
         text = text.split("</think>")[-1]
     return text.replace("<think>", "")
