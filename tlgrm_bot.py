@@ -71,6 +71,12 @@ async def ask_llm(chat_id: int, user_text: str) -> str:
     start = time.monotonic()
     async with llm_lock:
         r = await http.post(f"{OLLAMA_URL}/api/chat", json=payload)
+    if r.status_code == 404:
+        return (
+            f"A '{MODEL}' modell nincs letöltve az Ollamában.\n"
+            f"A Pi-n: ollama list  /  ollama pull {MODEL}\n"
+            "vagy javítsd az OLLAMA_MODEL nevet a .env fájlban."
+        )
     r.raise_for_status()
     data = r.json()
     answer = data["message"]["content"]
