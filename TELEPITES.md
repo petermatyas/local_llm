@@ -129,17 +129,19 @@ sudo systemctl restart ollama
 ### Modell letöltése és kipróbálása
 
 ```bash
-ollama pull qwen3:4b
-ollama run qwen3:4b --verbose
+ollama pull qwen3:4b-instruct
+ollama run qwen3:4b-instruct --verbose
 ```
 
-Írj be egy kérdést, pl. `Mi Magyarország fővárosa? Válaszolj röviden. /no_think`. A `--verbose` miatt a válasz végén látszik a sebesség:
+Írj be egy kérdést, pl. `Mi Magyarország fővárosa? Válaszolj röviden.` A `--verbose` miatt a válasz végén látszik a sebesség:
 - `prompt eval rate` – a kérdés feldolgozása (token/s)
 - `eval rate` – a válasz generálása; Pi 5-ön 4B modellnél **kb. 3–6 token/s** várható
 
 Kilépés: `/bye`.
 
-> A Qwen3 alapból „gondolkodik” (`<think>` blokk) válaszadás előtt, ami Pi-n nagyon lassú. A botban ezt kikapcsoljuk (`"think": false`); parancssorban a kérdés végére írt `/no_think` teszi ugyanezt.
+> **Fontos: az `-instruct` változatot töltsd le, ne a sima `qwen3:4b`-t.** Az Ollama `qwen3:4b` neve a Qwen3 frissebb, **mindig gondolkodó** („Thinking”) változatára mutat: minden válasz előtt több száz–ezer token belső mérlegelést ír, amit nem lehet kikapcsolni (a `"think": false` és a `/no_think` sem hat rá). Pi-n ez egy egyszavas válasznál is ~5 perc. Az `-instruct` változat azonnal válaszol. Ha egy névvel nem találja, nézd meg az elérhető neveket: https://ollama.com/library/qwen3/tags (olyat keress, amiben `instruct` szerepel).
+>
+> Ellenőrzés: a válasz ne tartalmazzon `</think>` szöveget, és egy rövid kérdésnél az `eval count` legyen néhány tucat token, ne több száz.
 
 Ha túl lassú, próbáld ki a kisebb modellt is: `ollama pull qwen3:1.7b` (kb. kétszer gyorsabb, de gyengébb magyarul). A botban a modell neve egy beállítás, bármikor cserélhető.
 
@@ -147,8 +149,7 @@ Ha túl lassú, próbáld ki a kisebb modellt is: `ollama pull qwen3:1.7b` (kb. 
 
 ```bash
 curl -s http://127.0.0.1:11434/api/chat -d '{
-  "model": "qwen3:4b",
-  "think": false,
+  "model": "qwen3:4b-instruct",
   "stream": false,
   "messages": [{"role": "user", "content": "Köszönj magyarul egy mondatban."}]
 }' | python3 -c "import sys,json; print(json.load(sys.stdin)['message']['content'])"
@@ -199,7 +200,9 @@ TELEGRAM_TOKEN=ide_jon_a_botfather_tokenje
 # vesszővel elválasztott Telegram felhasználói azonosítók; elsőre maradhat üresen
 ALLOWED_USER_IDS=
 OLLAMA_URL=http://127.0.0.1:11434
-OLLAMA_MODEL=qwen3:4b
+OLLAMA_MODEL=qwen3:4b-instruct
+# a válasz maximális hossza tokenben (végtelen generálás ellen); ~4 token/s mellett 512 ≈ 2 perc
+MAX_TOKENS=512
 # hány korábbi üzenetet kapjon meg a modell (kérdés+válasz párokban számolva ennek a fele)
 HISTORY_MESSAGES=10
 ```
@@ -222,7 +225,6 @@ Később ide kerül a tool-hívás (szenzorok, vezérlés) – lásd TERV.md.
 import asyncio
 import logging
 import os
-import re
 import time
 from collections import defaultdict, deque
 
@@ -240,8 +242,9 @@ ALLOWED = {
     int(x) for x in os.getenv("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x
 }
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
-MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b")
+MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct")
 HISTORY = int(os.getenv("HISTORY_MESSAGES", "10"))
+MAX_TOKENS = int(os.getenv("MAX_TOKENS", "512"))
 
 SYSTEM_PROMPT = (
     "Te egy otthoni asszisztens vagy, ami egy Raspberry Pi-n fut. "
@@ -282,14 +285,24 @@ async def ask_llm(chat_id: int, user_text: str) -> str:
     messages += list(history[chat_id])
     messages.append({"role": "user", "content": user_text})
 
-    payload = {"model": MODEL, "messages": messages, "stream": False, "think": False}
+    payload = {
+        "model": MODEL,
+        "messages": messages,
+        "stream": False,
+        "options": {"num_predict": MAX_TOKENS},  # végtelen generálás ellen
+    }
     start = time.monotonic()
     async with llm_lock:
         r = await http.post(f"{OLLAMA_URL}/api/chat", json=payload)
     r.raise_for_status()
     answer = r.json()["message"]["content"]
-    # biztonsági tartalék, ha mégis jönne gondolkodási blokk
-    answer = re.sub(r"<think>.*?</think>", "", answer, flags=re.S).strip()
+    # biztonsági tartalék, ha mégis gondolkodó modell futna:
+    # a gondolkodás néha nyitó <think> nélkül, csak záró </think>-kel jön
+    if "</think>" in answer:
+        answer = answer.split("</think>")[-1]
+    answer = answer.replace("<think>", "").strip()
+    if r.json().get("done_reason") == "length":
+        answer += "\n\n(a válasz a hosszkorlát miatt megszakadt)"
 
     history[chat_id].append({"role": "user", "content": user_text})
     history[chat_id].append({"role": "assistant", "content": answer})
@@ -460,7 +473,7 @@ Gyakori műveletek:
 | Nagyon lassú (< 2 token/s) | `vcgencmd get_throttled` ≠ `0x0` → hűtés vagy táp gond; vagy a gondolkodás nincs kikapcsolva; próbáld a `qwen3:1.7b`-t |
 | Minden kérdés előtt 10–30 s szünet | a modell kikerült a memóriából: ellenőrizd az `OLLAMA_KEEP_ALIVE=-1` beállítást (`systemctl show ollama | grep Environment`) |
 | Elfogy a memória / a Pi lefagy | `free -h`; csökkentsd az `OLLAMA_CONTEXT_LENGTH`-ot 4096-ra, vagy használj kisebb modellt |
-| A válaszokban `<think>` szöveg látszik | régebbi Ollama, ami nem ismeri a `think` paramétert → frissítsd (telepítő újrafuttatása) |
+| Egy rövid kérdésre is percekig tart, a válaszban angol „gondolkodás” és `</think>` látszik | gondolkodó modellváltozat fut (pl. sima `qwen3:4b`) → töltsd le az `-instruct` változatot, és állítsd be az `OLLAMA_MODEL`-ben |
 | Hosszú beszélgetés után lassul | a sok előzmény növeli a feldolgozandó szöveget: `/uj` parancs, vagy kisebb `HISTORY_MESSAGES` |
 
 ---
