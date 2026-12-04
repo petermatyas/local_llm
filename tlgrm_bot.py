@@ -31,6 +31,9 @@ MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct")
 HISTORY = int(os.getenv("HISTORY_MESSAGES", "10"))
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "512"))
 EDIT_INTERVAL = float(os.getenv("EDIT_INTERVAL", "1.5"))  # mp; a Telegram nem szereti a túl sűrű szerkesztést
+# THINK: üres = nem küldjük (instruct modellekhez), false = gondolkodás kikapcsolása
+# (pl. qwen3:1.7b), true = bekapcsolva (lassú!)
+THINK = os.getenv("THINK", "").strip().lower()
 
 SYSTEM_PROMPT = (
     "Te egy otthoni asszisztens vagy, ami egy Raspberry Pi-n fut. "
@@ -122,9 +125,12 @@ async def ask_llm(chat_id: int, user_text: str, streamer: TelegramStreamer) -> s
         "stream": True,
         "options": {"num_predict": MAX_TOKENS},  # végtelen generálás ellen
     }
+    if THINK in ("true", "false"):
+        payload["think"] = THINK == "true"
     start = time.monotonic()
     first_token_at = None
     buf = ""
+    thinking_tokens = 0
     final: dict = {}
 
     async with llm_lock:
@@ -142,7 +148,12 @@ async def ask_llm(chat_id: int, user_text: str, streamer: TelegramStreamer) -> s
                 chunk = json.loads(line)
                 if "error" in chunk:
                     raise RuntimeError(chunk["error"])
-                piece = chunk.get("message", {}).get("content", "")
+                msg = chunk.get("message", {})
+                if msg.get("thinking"):
+                    thinking_tokens += 1
+                    if not buf:
+                        await streamer.update(f"🤔 gondolkodik… ({thinking_tokens} token)")
+                piece = msg.get("content", "")
                 if piece:
                     if first_token_at is None:
                         first_token_at = time.monotonic()
@@ -152,8 +163,19 @@ async def ask_llm(chat_id: int, user_text: str, streamer: TelegramStreamer) -> s
                     final = chunk
 
     answer = clean(buf).strip()
+    raw_has_thinking = thinking_tokens > 0 or "</think>" in buf or (buf and not answer)
     if final.get("done_reason") == "length":
-        answer += "\n\n(a válasz a hosszkorlát miatt megszakadt)"
+        if raw_has_thinking and len(answer) < 50:
+            answer += (
+                f"\n\n(A modell a {MAX_TOKENS} tokenes keret nagy részét gondolkodásra "
+                "használta, a válaszra nem maradt hely. Használj instruct modellt, "
+                "vagy a .env-ben állítsd be: THINK=false)"
+            )
+        else:
+            answer += (
+                f"\n\n(a válasz a {MAX_TOKENS} tokenes hosszkorlát miatt megszakadt – "
+                "kérj rövidebb választ, vagy növeld a MAX_TOKENS értékét a .env-ben)"
+            )
 
     history[chat_id].append({"role": "user", "content": user_text})
     history[chat_id].append({"role": "assistant", "content": answer})
@@ -170,7 +192,10 @@ async def ask_llm(chat_id: int, user_text: str, streamer: TelegramStreamer) -> s
         f"kérdés feldolgozása: {p_cnt} token, {p_dur:.1f} s"
         f" ({p_cnt / p_dur if p_dur else 0:.1f} token/s)\n"
         f"válasz generálása: {e_cnt} token, {e_dur:.1f} s"
-        f" ({e_cnt / e_dur if e_dur else 0:.1f} token/s)"
+        f" ({e_cnt / e_dur if e_dur else 0:.1f} token/s)\n"
+        f"ebből gondolkodás: {'igen' if raw_has_thinking else 'nem'}"
+        f"{f' ({thinking_tokens} token)' if thinking_tokens else ''}, "
+        f"leállás oka: {final.get('done_reason', '?')}"
     )
     log.info("válasz kész: %s", last_stats.replace("\n", " | "))
     return answer or "(üres válasz)"
@@ -215,7 +240,8 @@ async def cmd_info(message: Message):
     except OSError:
         temp = "ismeretlen"
     await message.answer(
-        f"Modell: {MODEL}\nMemóriában: {loaded}\nCPU hőmérséklet: {temp}\n"
+        f"Modell: {MODEL} (THINK={THINK or 'nincs megadva'})\n"
+        f"Memóriában: {loaded}\nCPU hőmérséklet: {temp}\n"
         f"Max. válaszhossz: {MAX_TOKENS} token\n"
         f"Előzmény: {len(history[message.chat.id])} üzenet\n\n"
         f"Utolsó válasz:\n{last_stats}"
