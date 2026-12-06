@@ -5,12 +5,13 @@ import logging
 import os
 import time
 from collections import defaultdict, deque
+from pathlib import Path
 from typing import Protocol
 
 import httpx
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(Path(__file__).with_name(".env"), override=True)
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
 MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct")

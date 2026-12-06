@@ -211,6 +211,10 @@ HISTORY_MESSAGES=10
 chmod 600 ~/local_llm/bot/.env     # csak te olvashatod
 ```
 
+Az alkalmazás a `.env` fájlt a `llm_chat.py` mellől tölti be, ezért a bot
+indítási könyvtára nem számít. A fájl beállításai az azonos nevű, korábban
+átadott környezeti változókat is felülírják.
+
 ### A bot kódja: `bot.py`
 
 ```bash
