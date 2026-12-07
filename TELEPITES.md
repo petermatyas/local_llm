@@ -183,7 +183,8 @@ A program három Python fájlból áll, mindegyik a repó gyökerében van:
 
 | Fájl | Szerepe |
 |---|---|
-| `llm_chat.py` | közös rész: `.env` betöltése, Ollama-hívás folyamatos (streaming) válasszal, előzmények, megállítás, bemelegítés, `/info` adatai |
+| `llm_chat.py` | közös rész: `.env` betöltése, Ollama-hívás folyamatos (streaming) válasszal, eszközhívások, előzmények, megállítás, bemelegítés, `/info` adatai |
+| `tools.py` | a modell által hívható eszközök (dátum/idő, időjárás) – lásd 5.1 |
 | `tlgrm_bot.py` | Telegram-felület |
 | `terminal_bot.py` | terminálos felület (próbához, hibakereséshez) |
 
@@ -203,7 +204,7 @@ pip install -r requirements.txt
 Ha a repó privát, vagy nincs a Pi-n git hozzáférés, a fájlokat a saját gépedről is átmásolhatod (Windows PowerShellből):
 
 ```powershell
-scp llm_chat.py tlgrm_bot.py terminal_bot.py requirements.txt .env.example <felhasznalo>@raspberrypi.local:~/local_llm/
+scp llm_chat.py tools.py tlgrm_bot.py terminal_bot.py requirements.txt .env.example <felhasznalo>@raspberrypi.local:~/local_llm/
 ```
 
 Frissítés később: `cd ~/local_llm && git pull && .venv/bin/pip install -r requirements.txt`, majd a bot újraindítása (lásd 7. pont).
@@ -227,6 +228,9 @@ nano .env
 | `MAX_TOKENS` | a válasz maximális hossza tokenben; ~4 token/s mellett 512 ≈ 2 perc |
 | `THINK` | üres: instruct modellekhez; `false`: gondolkodó modellnél (pl. `qwen3:1.7b`) kikapcsolja a gondolkodást; `true`: bekapcsolja (lassú) |
 | `EDIT_INTERVAL` | milyen gyakran frissüljön a Telegram-üzenet válaszírás közben (másodperc) |
+| `TOOLS_ENABLED` | `true` (alap): a modell hívhat eszközöket; `false`: kikapcsolva (lásd 5.1) |
+| `TIMEZONE` | időzóna a dátumhoz és az időjáráshoz, alapból `Europe/Budapest` |
+| `LOCATION_NAME`, `LATITUDE`, `LONGITUDE` | az időjárás alapértelmezett helye (otthon); a koordinátát pl. a Google Térképen jobb kattintással lehet kimásolni |
 
 A `.env` fájlt a `llm_chat.py` a saját mappájából tölti be, ezért mindegy, honnan indítod a programot. A fájl beállításai felülírják az azonos nevű, máshol (pl. systemd-ben) megadott környezeti változókat.
 
@@ -249,7 +253,28 @@ Parancsok:
 | `/start` | bemutatkozás |
 | `/stop` | a folyamatban lévő válasz megállítása |
 | `/uj` | előzmények törlése, új beszélgetés |
-| `/info` | modell, memória, CPU hőmérséklet, és az utolsó válasz időadatai (hol ment el az idő) |
+| `/info` | modell, memória, CPU hőmérséklet, elérhető eszközök, és az utolsó válasz adatai (hol ment el az idő, milyen eszközt hívott) |
+
+### 5.1 Eszközök: dátum, idő, időjárás
+
+A modell magától nem tudja, milyen nap van, és nem lát ki az internetre. Ehhez **eszközöket** (function calling) kap: a kérdés alapján eldönti, hogy meghív-e egyet, a program végrehajtja, és az eredményből fogalmazza meg a választ.
+
+| Eszköz | Mit ad vissza | Honnan | Példakérdések |
+|---|---|---|---|
+| `get_current_datetime` | dátum, a hét napja, pontos idő, hét száma | a Pi órája (internet nem kell) | „Milyen nap van ma?”, „Hány óra van?”, „Hányadika van?” |
+| `get_weather` | ma: jelenlegi idő + napi előrejelzés; 1–6 nap múlva: napi előrejelzés; mindkettő 3 óránkénti bontással (min/max hőmérséklet, csapadék és valószínűsége, szél, napkelte/napnyugta) | [Open-Meteo](https://open-meteo.com) – ingyenes, regisztráció és API-kulcs nélkül | „Milyen idő van most?”, „Milyen idő lesz holnap?”, „Esni fog szombaton?”, „Milyen idő lesz holnap Debrecenben?” |
+
+Működés közben a Telegram-üzenetben (és a terminálban) rövid ideig látszik, mit csinál: `🕒 dátum és idő lekérdezése…`, `🌦 időjárás lekérdezése…`.
+
+Tudnivalók:
+- **Hely:** ha a kérdésben nincs település, az időjárás a `.env`-ben megadott otthoni helyre (`LOCATION_NAME`, `LATITUDE`, `LONGITUDE`) vonatkozik. Település megnevezésekor az Open-Meteo településkeresőjét használja.
+- **Adatvédelem:** az időjárás-lekérdezéskor a koordináták (illetve a megnevezett település neve) az Open-Meteo szerveréhez kerülnek. A kérdés szövege nem.
+- **Gyorsítótár:** ugyanarra a helyre 10 percig nem kérdez újra, így egymás utáni kérdések gyorsabbak.
+- **Sebesség:** egy eszközhívásos kérdés két kört jelent a modellnek (eszköz kiválasztása, majd a válasz), ezért lassabb egy sima kérdésnél. Az eszközök leírása kb. 300 token pluszt jelent minden kérdésnél; ezt az Ollama a második kérdéstől gyorsítótárból veszi.
+- Ha a modell mégsem hív eszközt (pl. kitalál egy dátumot), fogalmazz egyértelműbben („Nézd meg, milyen idő lesz holnap”). Kis modelleknél ez előfordul; a `/info` kimenetében látszik, hívott-e eszközt.
+- `TOOLS_ENABLED=false` mellett a modell eszközök nélkül, a korábbi módon válaszol.
+
+Új eszköz hozzáadása: a [tools.py](tools.py)-ban egy `async` függvény a `@tool(...)` dekorátorral (név, leírás, paraméterek JSON-sémája, állapotfelirat). A modell a leírás alapján dönti el, mikor hívja, ezért az legyen rövid és egyértelmű. Így kerülnek majd be a szenzor-lekérdezések is.
 
 ---
 
@@ -367,6 +392,8 @@ Gyakori műveletek:
 | „a válasz a … tokenes hosszkorlát miatt megszakadt” | kérj rövidebb választ, vagy növeld a `MAX_TOKENS` értékét; ha közben „gondolkodás” is volt, lásd a `THINK` beállítást |
 | `Conflict: terminated by other getUpdates request` | két példány fut ugyanazzal a tokennel (pl. kézzel indított és systemd-s) – az egyiket állítsd le |
 | Induláskor „bemelegítés sikertelen” a naplóban | az Ollama még nem indult el (a bot ettől még működik, csak az első kérdés lassabb), vagy `nincs letöltve` esetén rossz az `OLLAMA_MODEL` név |
+| Dátumot / időjárást kitalál ahelyett, hogy lekérdezné | a `/info`-ban nézd meg, volt-e eszközhívás; ellenőrizd, hogy `TOOLS_ENABLED` nem `false`; fogalmazz egyértelműbben; instruct modell kell (a gondolkodó és a régebbi kis modellek gyengébbek az eszközhívásban) |
+| „időjárás lekérdezése…” után hiba (`ConnectError`, `ReadTimeout`) | nincs internet a Pi-n, vagy az Open-Meteo nem elérhető: `curl -s "https://api.open-meteo.com/v1/forecast?latitude=47.5&longitude=19.04&current=temperature_2m"` |
 | `ModuleNotFoundError` induláskor | nem a virtuális környezet Pythonja fut: `source .venv/bin/activate`, majd `pip install -r requirements.txt` |
 
 ---
@@ -381,7 +408,7 @@ Gyakori műveletek:
 
 ## 10. Következő lépések
 
-Ez a bot a [TERV.md](TERV.md) szerinti architektúra első darabja. Ezután jön:
-1. a registry (`registry/*.yaml`) és az InfluxDB-adapter – szenzor-lekérdezések;
-2. a tool-hívó ciklus: a `llm_chat.py` `ask_llm` függvénye bővül eszközleírásokkal (`tools`), és a modell által kért függvényeket a program hajtja végre – mivel ez a közös modul, a Telegram és a terminálos felület is egyszerre kapja meg;
+Ez a bot a [TERV.md](TERV.md) szerinti architektúra első darabja. Az eszközhívó ciklus már kész (5.1 pont: dátum, idő, időjárás). Ezután jön:
+1. a registry (`registry/*.yaml`) és az InfluxDB-adapter – szenzor-lekérdezések új eszközökként a `tools.py` mintájára;
+2. grafikon-készítés (képként küldve a Telegramba);
 3. a vezérlési réteg megerősítő gombokkal, majd a gépi csatorna (REST, MQTT).

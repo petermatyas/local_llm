@@ -16,18 +16,27 @@ from dotenv import load_dotenv
 # ezért a llm_chat importja UTÁN olvashatják a saját beállításaikat.
 load_dotenv(Path(__file__).with_name(".env"), override=True)
 
+import tools  # noqa: E402 – a .env betöltése után
+
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
 MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct")
 HISTORY = int(os.getenv("HISTORY_MESSAGES", "10"))
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "512"))
 THINK = os.getenv("THINK", "").strip().lower()
+TOOLS_ENABLED = os.getenv("TOOLS_ENABLED", "true").strip().lower() not in ("false", "0", "no")
+MAX_TOOL_ROUNDS = 3  # ennyi egymást követő eszközhívási kör után kötelező válaszolni
 
 SYSTEM_PROMPT = (
     "Te egy otthoni asszisztens vagy, ami egy Raspberry Pi-n fut. "
     "Mindig magyarul válaszolj, röviden és lényegre törően, "
     "legfeljebb néhány mondatban, hacsak a felhasználó nem kér részletes választ. "
+    "Ha a válaszhoz aktuális adat kell (dátum, idő, időjárás), hívd meg a megfelelő "
+    "eszközt, és csak az eszköz által visszaadott adatokra támaszkodj. "
     "Ha nem tudsz valamit, mondd meg őszintén, ne találj ki adatot."
 )
+
+# Állapotüzenetek prefixei (a felületek ezek alapján felülírhatják őket a válasszal)
+STATUS_PREFIXES = ("🤔", "🔧", "🕒", "🌦")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
@@ -101,6 +110,12 @@ async def warmup() -> None:
                     type(e).__name__, e)
 
 
+async def aclose() -> None:
+    """HTTP-kliensek lezárása kilépéskor."""
+    await http.aclose()
+    await tools.aclose()
+
+
 async def system_info(chat_id: int) -> str:
     """Modell- és rendszeradatok szövegként (/info parancs mindkét felületen)."""
     try:
@@ -115,15 +130,84 @@ async def system_info(chat_id: int) -> str:
             temp = f"{int(f.read()) / 1000:.1f} °C"
     except OSError:
         temp = "ismeretlen"
+    tool_names = ", ".join(tools.TOOLS) if TOOLS_ENABLED else "kikapcsolva"
     return (
         f"Modell: {MODEL} (THINK={THINK or 'nincs megadva'})\n"
         f"Memóriában: {loaded}\n"
         f"CPU hőmérséklet: {temp}\n"
         f"Max. válaszhossz: {MAX_TOKENS} token\n"
+        f"Eszközök: {tool_names}\n"
         f"Előzmény: {len(history[chat_id])} üzenet\n"
         f"Generálás folyamatban: {'igen' if is_running() else 'nem'}\n\n"
         f"Utolsó válasz:\n{last_stats}"
     )
+
+
+class _ModelMissing(Exception):
+    pass
+
+
+@dataclass
+class _Stats:
+    first_token_at: float | None = None
+    thinking_tokens: int = 0
+    p_cnt: int = 0
+    p_dur: float = 0.0
+    e_cnt: int = 0
+    e_dur: float = 0.0
+    rounds: int = 0
+
+
+async def _chat_round(
+    messages: list[dict], use_tools: bool, streamer: Streamer, stats: _Stats
+) -> tuple[str, list[dict], dict]:
+    """Egy kérés az Ollamához. Visszaad: (szöveg, eszközhívások, záró chunk)."""
+    payload: dict = {
+        "model": MODEL,
+        "messages": messages,
+        "stream": True,
+        "options": {"num_predict": MAX_TOKENS},
+    }
+    if use_tools:
+        payload["tools"] = tools.schemas()
+    if THINK in ("true", "false"):
+        payload["think"] = THINK == "true"
+    show_thinking = THINK == "true"
+
+    buf = ""
+    tool_calls: list[dict] = []
+    final: dict = {}
+    stats.rounds += 1
+    async with http.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as r:
+        if r.status_code == 404:
+            raise _ModelMissing
+        r.raise_for_status()
+        async for line in r.aiter_lines():
+            if not line.strip():
+                continue
+            chunk = json.loads(line)
+            if "error" in chunk:
+                raise RuntimeError(chunk["error"])
+            msg = chunk.get("message", {})
+            if show_thinking and msg.get("thinking"):
+                stats.thinking_tokens += 1
+                if not buf:
+                    await streamer.update(f"🤔 gondolkodik… ({stats.thinking_tokens} token)")
+            if msg.get("tool_calls"):
+                tool_calls.extend(msg["tool_calls"])
+            piece = msg.get("content", "")
+            if piece:
+                if stats.first_token_at is None:
+                    stats.first_token_at = time.monotonic()
+                buf += piece
+                await streamer.update(clean(buf))
+            if chunk.get("done"):
+                final = chunk
+    stats.p_cnt += final.get("prompt_eval_count", 0)
+    stats.p_dur += final.get("prompt_eval_duration", 0) / 1e9
+    stats.e_cnt += final.get("eval_count", 0)
+    stats.e_dur += final.get("eval_duration", 0) / 1e9
+    return buf, tool_calls, final
 
 
 async def ask_llm(chat_id: int, user_text: str, streamer: Streamer) -> str:
@@ -132,53 +216,39 @@ async def ask_llm(chat_id: int, user_text: str, streamer: Streamer) -> str:
     messages += list(history[chat_id])
     messages.append({"role": "user", "content": user_text})
 
-    payload = {
-        "model": MODEL,
-        "messages": messages,
-        "stream": True,
-        "options": {"num_predict": MAX_TOKENS},
-    }
-    if THINK in ("true", "false"):
-        payload["think"] = THINK == "true"
-    show_thinking = THINK == "true"
     start = time.monotonic()
-    first_token_at = None
+    stats = _Stats()
     buf = ""
-    thinking_tokens = 0
     final: dict = {}
+    used_tools: list[str] = []
     stopped = False
 
     async with llm_lock:
         running = _Running(chat_id, asyncio.current_task())
         _running = running
         try:
-            async with http.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as r:
-                if r.status_code == 404:
-                    return (
-                        f"A '{MODEL}' modell nincs letöltve az Ollamában.\n"
-                        f"A gépen: ollama list  /  ollama pull {MODEL}\n"
-                        "vagy javítsd az OLLAMA_MODEL nevet a .env fájlban."
-                    )
-                r.raise_for_status()
-                async for line in r.aiter_lines():
-                    if not line.strip():
-                        continue
-                    chunk = json.loads(line)
-                    if "error" in chunk:
-                        raise RuntimeError(chunk["error"])
-                    msg = chunk.get("message", {})
-                    if show_thinking and msg.get("thinking"):
-                        thinking_tokens += 1
-                        if not buf:
-                            await streamer.update(f"🤔 gondolkodik… ({thinking_tokens} token)")
-                    piece = msg.get("content", "")
-                    if piece:
-                        if first_token_at is None:
-                            first_token_at = time.monotonic()
-                        buf += piece
-                        await streamer.update(clean(buf))
-                    if chunk.get("done"):
-                        final = chunk
+            for round_no in range(MAX_TOOL_ROUNDS + 1):
+                # az utolsó körben már nem adunk eszközt, hogy mindenképp válaszoljon
+                use_tools = TOOLS_ENABLED and round_no < MAX_TOOL_ROUNDS
+                buf, tool_calls, final = await _chat_round(messages, use_tools, streamer, stats)
+                if not tool_calls:
+                    break
+                # A modell eszközt kért: végrehajtjuk, az eredményt visszaadjuk neki.
+                messages.append({"role": "assistant", "content": buf, "tool_calls": tool_calls})
+                for call in tool_calls:
+                    fn = call.get("function", {})
+                    name = fn.get("name", "")
+                    await streamer.update(f"{tools.label(name)}…", final=True)
+                    result = await tools.call(name, fn.get("arguments") or {})
+                    messages.append({"role": "tool", "tool_name": name, "content": result})
+                    used_tools.append(name)
+                buf = ""
+        except _ModelMissing:
+            return (
+                f"A '{MODEL}' modell nincs letöltve az Ollamában.\n"
+                f"A gépen: ollama list  /  ollama pull {MODEL}\n"
+                "vagy javítsd az OLLAMA_MODEL nevet a .env fájlban."
+            )
         except asyncio.CancelledError:
             if not running.stop_requested:
                 raise  # valódi leállítás (pl. program kilépés) – továbbengedjük
@@ -190,7 +260,7 @@ async def ask_llm(chat_id: int, user_text: str, streamer: Streamer) -> str:
 
     answer = clean(buf).strip()
     note = ""
-    raw_has_thinking = thinking_tokens > 0 or "</think>" in buf or (buf and not answer)
+    raw_has_thinking = stats.thinking_tokens > 0 or "</think>" in buf or (buf and not answer)
     if stopped:
         note = "\n\n⏹ (megállítva)"
     elif final.get("done_reason") == "length":
@@ -206,27 +276,25 @@ async def ask_llm(chat_id: int, user_text: str, streamer: Streamer) -> str:
                 "kérj rövidebb választ, vagy növeld a MAX_TOKENS értékét a .env-ben)"
             )
 
-    # Az előzményekbe csak a modell saját szövege kerül, a megjegyzés nem –
-    # különben a modell a következő válaszaiban utánozhatná.
+    # Az előzményekbe csak a kérdés és a modell végső szövege kerül – sem a bot
+    # megjegyzése, sem az eszközhívások nyers adatai (az előzmény így rövid marad).
     # Megállított válasz nem kerül az előzményekbe.
     if not stopped and answer:
         history[chat_id].append({"role": "user", "content": user_text})
         history[chat_id].append({"role": "assistant", "content": answer})
 
     total = time.monotonic() - start
-    wait = (first_token_at or time.monotonic()) - start
-    p_cnt = final.get("prompt_eval_count", 0)
-    p_dur = final.get("prompt_eval_duration", 0) / 1e9
-    e_cnt = final.get("eval_count", 0)
-    e_dur = final.get("eval_duration", 0) / 1e9
+    wait = (stats.first_token_at or time.monotonic()) - start
+    s = stats
     last_stats = (
-        f"összesen {total:.1f} s, első szóig {wait:.1f} s\n"
-        f"kérdés feldolgozása: {p_cnt} token, {p_dur:.1f} s"
-        f" ({p_cnt / p_dur if p_dur else 0:.1f} token/s)\n"
-        f"válasz generálása: {e_cnt} token, {e_dur:.1f} s"
-        f" ({e_cnt / e_dur if e_dur else 0:.1f} token/s)\n"
+        f"összesen {total:.1f} s, első szóig {wait:.1f} s, {s.rounds} kör\n"
+        f"eszközök: {', '.join(used_tools) or 'nem volt'}\n"
+        f"kérdés feldolgozása: {s.p_cnt} token, {s.p_dur:.1f} s"
+        f" ({s.p_cnt / s.p_dur if s.p_dur else 0:.1f} token/s)\n"
+        f"válasz generálása: {s.e_cnt} token, {s.e_dur:.1f} s"
+        f" ({s.e_cnt / s.e_dur if s.e_dur else 0:.1f} token/s)\n"
         f"ebből gondolkodás: {'igen' if raw_has_thinking else 'nem'}"
-        f"{f' ({thinking_tokens} token)' if thinking_tokens else ''}, "
+        f"{f' ({s.thinking_tokens} token)' if s.thinking_tokens else ''}, "
         f"leállás oka: {'megállítva' if stopped else final.get('done_reason', '?')}"
     )
     log.info("válasz kész: %s", last_stats.replace("\n", " | "))

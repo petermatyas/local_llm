@@ -8,7 +8,7 @@ import logging
 import signal
 
 import llm_chat
-from llm_chat import MODEL, ask_llm, history, http
+from llm_chat import MODEL, STATUS_PREFIXES, ask_llm, history
 
 log = logging.getLogger("bot")
 CHAT_ID = 0
@@ -19,13 +19,16 @@ class ConsoleStreamer:
         self.last_text = ""
 
     async def update(self, text: str, final: bool = False) -> None:
-        if text.startswith("🤔 gondolkodik…"):
+        # Állapotsor (gondolkodik / eszköz fut): ugyanabban a sorban, felülírható.
+        if text.startswith(STATUS_PREFIXES):
+            if self.last_text.startswith(STATUS_PREFIXES):
+                print("\r" + " " * (len(self.last_text) + 2), end="")
             print(f"\r{text}", end="", flush=True)
             self.last_text = text
             return
 
-        if self.last_text.startswith("🤔 gondolkodik…"):
-            print("\r" + " " * len(self.last_text) + "\r", end="", flush=True)
+        if self.last_text.startswith(STATUS_PREFIXES):
+            print("\r" + " " * (len(self.last_text) + 2) + "\r", end="", flush=True)
             self.last_text = ""
 
         if text.startswith(self.last_text):
@@ -93,7 +96,7 @@ async def main() -> None:
     except KeyboardInterrupt:
         print("\nKilépés.")
     finally:
-        await http.aclose()
+        await llm_chat.aclose()
 
 
 if __name__ == "__main__":

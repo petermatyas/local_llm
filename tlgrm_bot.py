@@ -18,7 +18,7 @@ from aiogram.types import Message
 
 # A llm_chat importja tölti be a .env-et, ezért ennek a beállítások olvasása előtt kell lennie.
 import llm_chat
-from llm_chat import MODEL, ask_llm, history, http, llm_lock
+from llm_chat import MODEL, ask_llm, history, llm_lock
 
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 ALLOWED = {
@@ -163,7 +163,7 @@ async def main():
         await dp.start_polling(bot)
     finally:
         warmup_task.cancel()
-        await http.aclose()
+        await llm_chat.aclose()
 
 
 if __name__ == "__main__":
