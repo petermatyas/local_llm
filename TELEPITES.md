@@ -168,6 +168,7 @@ curl -s http://127.0.0.1:11434/api/chat -d '{
    - `/setcommands` → válaszd ki a botot, majd küldd el:
      ```
      start - Bemutatkozás
+     stop - A folyamatban lévő válasz megállítása
      uj - Új beszélgetés (előzmények törlése)
      info - Modell és rendszer adatai
      ```
@@ -178,262 +179,133 @@ A saját Telegram felhasználói azonosítódat (szám) nem kell külön kiderí
 
 ## 5. A bot telepítése a Pi-re
 
-### Könyvtár és Python környezet
+A program három Python fájlból áll, mindegyik a repó gyökerében van:
+
+| Fájl | Szerepe |
+|---|---|
+| `llm_chat.py` | közös rész: `.env` betöltése, Ollama-hívás folyamatos (streaming) válasszal, előzmények, megállítás, bemelegítés, `/info` adatai |
+| `tlgrm_bot.py` | Telegram-felület |
+| `terminal_bot.py` | terminálos felület (próbához, hibakereséshez) |
+
+### Letöltés és Python környezet
 
 ```bash
-sudo apt install -y python3-venv
-mkdir -p ~/local_llm/bot && cd ~/local_llm/bot
+sudo apt install -y git python3-venv
+cd ~
+git clone https://github.com/petermatyas/local_llm.git
+cd ~/local_llm
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
-pip install "aiogram>=3.7,<4" httpx python-dotenv
+pip install -r requirements.txt
 ```
+
+Ha a repó privát, vagy nincs a Pi-n git hozzáférés, a fájlokat a saját gépedről is átmásolhatod (Windows PowerShellből):
+
+```powershell
+scp llm_chat.py tlgrm_bot.py terminal_bot.py requirements.txt .env.example <felhasznalo>@raspberrypi.local:~/local_llm/
+```
+
+Frissítés később: `cd ~/local_llm && git pull && .venv/bin/pip install -r requirements.txt`, majd a bot újraindítása (lásd 7. pont).
 
 ### Beállítások: `.env`
 
 ```bash
-nano ~/local_llm/bot/.env
+cd ~/local_llm
+cp .env.example .env
+chmod 600 .env          # csak te olvashatod
+nano .env
 ```
 
-```ini
-TELEGRAM_TOKEN=ide_jon_a_botfather_tokenje
-# vesszővel elválasztott Telegram felhasználói azonosítók; elsőre maradhat üresen
-ALLOWED_USER_IDS=
-OLLAMA_URL=http://127.0.0.1:11434
-OLLAMA_MODEL=qwen3:4b-instruct
-# a válasz maximális hossza tokenben (végtelen generálás ellen); ~4 token/s mellett 512 ≈ 2 perc
-MAX_TOKENS=512
-# hány korábbi üzenetet kapjon meg a modell (kérdés+válasz párokban számolva ennek a fele)
-HISTORY_MESSAGES=10
-```
+| Beállítás | Jelentése |
+|---|---|
+| `TELEGRAM_TOKEN` | a BotFather-től kapott token |
+| `ALLOWED_USER_IDS` | vesszővel elválasztott Telegram felhasználói azonosítók; elsőre maradhat üresen (lásd 6. pont) |
+| `OLLAMA_URL` | alapból `http://127.0.0.1:11434` |
+| `OLLAMA_MODEL` | pl. `qwen3:4b-instruct` – pontosan úgy, ahogy az `ollama list` mutatja |
+| `HISTORY_MESSAGES` | hány korábbi üzenetet kapjon meg a modell (kérdés és válasz külön számít) |
+| `MAX_TOKENS` | a válasz maximális hossza tokenben; ~4 token/s mellett 512 ≈ 2 perc |
+| `THINK` | üres: instruct modellekhez; `false`: gondolkodó modellnél (pl. `qwen3:1.7b`) kikapcsolja a gondolkodást; `true`: bekapcsolja (lassú) |
+| `EDIT_INTERVAL` | milyen gyakran frissüljön a Telegram-üzenet válaszírás közben (másodperc) |
 
-```bash
-chmod 600 ~/local_llm/bot/.env     # csak te olvashatod
-```
+A `.env` fájlt a `llm_chat.py` a saját mappájából tölti be, ezért mindegy, honnan indítod a programot. A fájl beállításai felülírják az azonos nevű, máshol (pl. systemd-ben) megadott környezeti változókat.
 
-Az alkalmazás a `.env` fájlt a `llm_chat.py` mellől tölti be, ezért a bot
-indítási könyvtára nem számít. A fájl beállításai az azonos nevű, korábban
-átadott környezeti változókat is felülírják.
+### Mit tud a bot
 
-### A bot kódja: `bot.py`
-
-```bash
-nano ~/local_llm/bot/bot.py
-```
-
-```python
-"""Egyszerű Telegram bot, ami a lokális Ollama modellel beszélget.
-
-Később ide kerül a tool-hívás (szenzorok, vezérlés) – lásd TERV.md.
-"""
-import asyncio
-import logging
-import os
-import time
-from collections import defaultdict, deque
-
-import httpx
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command, CommandStart
-from aiogram.types import Message
-from aiogram.utils.chat_action import ChatActionSender
-from dotenv import load_dotenv
-
-load_dotenv()
-
-TOKEN = os.environ["TELEGRAM_TOKEN"]
-ALLOWED = {
-    int(x) for x in os.getenv("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x
-}
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
-MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct")
-HISTORY = int(os.getenv("HISTORY_MESSAGES", "10"))
-MAX_TOKENS = int(os.getenv("MAX_TOKENS", "512"))
-
-SYSTEM_PROMPT = (
-    "Te egy otthoni asszisztens vagy, ami egy Raspberry Pi-n fut. "
-    "Mindig magyarul válaszolj, röviden és lényegre törően. "
-    "Ha nem tudsz valamit, mondd meg őszintén, ne találj ki adatot."
-)
-
-TELEGRAM_MAX = 4000  # a Telegram limit 4096 karakter, hagyunk tartalékot
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("bot")
-
-bot = Bot(TOKEN)
-dp = Dispatcher()
-http = httpx.AsyncClient(timeout=httpx.Timeout(300.0))
-history: dict[int, deque] = defaultdict(lambda: deque(maxlen=HISTORY))
-llm_lock = asyncio.Lock()  # a Pi egyszerre egy kérést bír jól
-
-
-def allowed(message: Message) -> bool:
-    return message.from_user is not None and message.from_user.id in ALLOWED
-
-
-def split_text(text: str, size: int = TELEGRAM_MAX) -> list[str]:
-    parts = []
-    while len(text) > size:
-        cut = text.rfind("\n", 0, size)
-        if cut < size // 2:
-            cut = size
-        parts.append(text[:cut])
-        text = text[cut:].lstrip()
-    parts.append(text)
-    return parts
-
-
-async def ask_llm(chat_id: int, user_text: str) -> str:
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    messages += list(history[chat_id])
-    messages.append({"role": "user", "content": user_text})
-
-    payload = {
-        "model": MODEL,
-        "messages": messages,
-        "stream": False,
-        "options": {"num_predict": MAX_TOKENS},  # végtelen generálás ellen
-    }
-    start = time.monotonic()
-    async with llm_lock:
-        r = await http.post(f"{OLLAMA_URL}/api/chat", json=payload)
-    r.raise_for_status()
-    answer = r.json()["message"]["content"]
-    # biztonsági tartalék, ha mégis gondolkodó modell futna:
-    # a gondolkodás néha nyitó <think> nélkül, csak záró </think>-kel jön
-    if "</think>" in answer:
-        answer = answer.split("</think>")[-1]
-    answer = answer.replace("<think>", "").strip()
-    if r.json().get("done_reason") == "length":
-        answer += "\n\n(a válasz a hosszkorlát miatt megszakadt)"
-
-    history[chat_id].append({"role": "user", "content": user_text})
-    history[chat_id].append({"role": "assistant", "content": answer})
-    log.info("válasz %.1f s alatt, %d karakter", time.monotonic() - start, len(answer))
-    return answer or "(üres válasz)"
-
-
-# --- nem engedélyezett felhasználók ---------------------------------------
-@dp.message(~F.from_user.id.in_(ALLOWED))
-async def not_allowed(message: Message):
-    uid = message.from_user.id if message.from_user else "?"
-    log.warning("elutasítva: %s (%s)", uid, message.from_user and message.from_user.full_name)
-    await message.answer(
-        f"Nincs jogosultságod ehhez a bothoz.\nA Telegram azonosítód: {uid}"
-    )
-
-
-# --- parancsok --------------------------------------------------------------
-@dp.message(CommandStart())
-async def cmd_start(message: Message):
-    await message.answer(
-        "Szia! Lokális nyelvi modell vagyok a Raspberry Pi-n.\n"
-        "Írj bármit, és válaszolok (ez eltarthat fél percig is).\n"
-        "/uj – új beszélgetés\n/info – rendszeradatok"
-    )
-
-
-@dp.message(Command("uj"))
-async def cmd_new(message: Message):
-    history[message.chat.id].clear()
-    await message.answer("Előzmények törölve, kezdhetünk tiszta lappal.")
-
-
-@dp.message(Command("info"))
-async def cmd_info(message: Message):
-    try:
-        ps = (await http.get(f"{OLLAMA_URL}/api/ps")).json().get("models", [])
-        loaded = ", ".join(m["name"] for m in ps) or "nincs betöltve"
-    except Exception as e:  # noqa: BLE001
-        loaded = f"Ollama nem elérhető ({e})"
-    try:
-        with open("/sys/class/thermal/thermal_zone0/temp") as f:
-            temp = f"{int(f.read()) / 1000:.1f} °C"
-    except OSError:
-        temp = "ismeretlen"
-    await message.answer(
-        f"Modell: {MODEL}\nMemóriában: {loaded}\nCPU hőmérséklet: {temp}\n"
-        f"Előzmény: {len(history[message.chat.id])} üzenet"
-    )
-
-
-# --- szöveges üzenetek → LLM -----------------------------------------------
-@dp.message(F.text)
-async def on_text(message: Message):
-    if llm_lock.locked():
-        await message.answer("Épp egy másik kérdésen dolgozom, sorra kerülsz…")
-    try:
-        async with ChatActionSender.typing(bot=bot, chat_id=message.chat.id):
-            answer = await ask_llm(message.chat.id, message.text)
-    except httpx.HTTPError as e:
-        log.exception("LLM hiba")
-        await message.answer(f"Hiba a nyelvi modell elérésekor: {e}")
-        return
-    for part in split_text(answer):
-        await message.answer(part)
-
-
-@dp.message()
-async def other(message: Message):
-    await message.answer("Egyelőre csak szöveges üzenetet értek.")
-
-
-async def main():
-    log.info("indul: modell=%s, engedélyezett felhasználók=%s", MODEL, ALLOWED or "nincs")
-    try:
-        await dp.start_polling(bot)
-    finally:
-        await http.aclose()
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-Mit csinál:
 - **long polling**-gal kérdezi le a Telegramot, így nem kell portot nyitni a routeren, nem kell domain és HTTPS;
 - csak az `ALLOWED_USER_IDS`-ben szereplőknek válaszol, mindenki másnak megírja az azonosítóját és naplózza a próbálkozást;
-- chatenként megjegyzi az utolsó `HISTORY_MESSAGES` üzenetet (csak memóriában – újraindításkor törlődik);
-- válaszadás közben „gépel…” jelzést mutat;
+- **induláskor betölti a modellt** (bemelegítés), így az első kérdés sem lassú;
+- a válasz **írás közben jelenik meg**: előbb egy `⏳ …` üzenet, ami kb. 1,5 másodpercenként bővül; a 4000 karakternél hosszabb válasz több üzenetre bomlik;
+- a **`/stop`** paranccsal a folyamatban lévő válasz megállítható – az Ollama is abbahagyja a generálást, a Pi felszabadul;
+- hiba esetén a `⏳ …` üzenet helyére a hibaüzenet kerül;
+- chatenként megjegyzi az utolsó `HISTORY_MESSAGES` üzenetet (csak memóriában – újraindításkor törlődik); a megállított válaszok és a bot saját megjegyzései (pl. „hosszkorlát miatt megszakadt”) nem kerülnek az előzmények közé;
 - egyszerre csak egy kérést küld a modellnek, a többi sorban áll;
-- a 4096 karakternél hosszabb válaszokat feldarabolja;
 - a választ sima szövegként küldi (nem Markdownként), hogy a modell formázási hibái ne okozzanak küldési hibát.
+
+Parancsok:
+
+| Parancs | Mit csinál |
+|---|---|
+| `/start` | bemutatkozás |
+| `/stop` | a folyamatban lévő válasz megállítása |
+| `/uj` | előzmények törlése, új beszélgetés |
+| `/info` | modell, memória, CPU hőmérséklet, és az utolsó válasz időadatai (hol ment el az idő) |
 
 ---
 
 ## 6. Első indítás és engedélyezés
 
 ```bash
-cd ~/local_llm/bot
+cd ~/local_llm
 source .venv/bin/activate
-python bot.py
+python tlgrm_bot.py
 ```
 
-1. Telegramban keresd meg a botot a felhasználóneve alapján (pl. `@otthon_llm_bot`), és nyomd meg a *Start* gombot.
+Induláskor a naplóban ezek a sorok jelennek meg:
+
+```
+... INFO indul: modell=qwen3:4b-instruct, engedélyezett felhasználók=nincs
+... INFO bemelegítés kész: qwen3:4b-instruct betöltve, 12.3 s
+... INFO Run polling for bot @..._bot ...
+```
+
+(Ha a bemelegítésnél `nincs letöltve` hiba látszik, az `OLLAMA_MODEL` név nem egyezik az `ollama list` kimenetével.)
+
+1. Telegramban nyisd meg a botot: a BotFather üzenetében lévő `t.me/..._bot` linkkel, vagy keresd a felhasználóneve alapján, és nyomd meg a *Start* gombot. (A bot nem írhat elsőként – neked kell megnyitnod.)
 2. A bot visszaírja: `Nincs jogosultságod… A Telegram azonosítód: 123456789`.
 3. Állítsd le a botot (`Ctrl+C`), és írd be az azonosítót a `.env`-be:
    ```ini
    ALLOWED_USER_IDS=123456789
    ```
    (Több felhasználónál vesszővel: `123456789,987654321`.)
-4. Indítsd újra: `python bot.py`, majd írj neki egy kérdést. Az első válasz lassabb lehet, ha a modell még nincs betöltve.
+4. Indítsd újra: `python tlgrm_bot.py`, majd írj neki egy kérdést.
 
 ### Terminálos használat
 
-A Telegram bot helyett közvetlenül a terminálból is kérdezheted a modellt. Ugyanazt a `.env` beállítást, modellt, előzménykezelést és válaszstreamelést használja:
+A Telegram bot helyett közvetlenül a terminálból is kérdezheted a modellt. Ugyanazt a `.env` beállítást, modellt, előzménykezelést és folyamatos válaszmegjelenítést használja:
 
 ```bash
-cd ~/local_llm/bot
+cd ~/local_llm
 source .venv/bin/activate
 python terminal_bot.py
 ```
 
-Írd be a kérdést, majd nyomj Entert. Parancsok: `/uj` törli az előzményeket, `/info` megmutatja a modell és az utolsó válasz adatait, `/kilep` kilép.
+Írd be a kérdést, majd nyomj Entert.
+
+| Parancs / billentyű | Mit csinál |
+|---|---|
+| `Ctrl+C` válaszírás közben | megállítja a választ |
+| `Ctrl+C` a `Te>` promptnál, vagy `/kilep` | kilépés |
+| `/uj` | előzmények törlése |
+| `/info` | modell és az utolsó válasz adatai |
+
+A terminálos felület és a Telegram bot egyszerre is futhat, de ugyanazt az Ollamát használják, így egymást lassítják.
 
 ---
 
 ## 7. Automatikus indulás (systemd szolgáltatás)
+
+Az alábbi példában a felhasználónév `ha1mp` – ha nálad más, a három helyen írd át.
 
 ```bash
 sudo nano /etc/systemd/system/llm-bot.service
@@ -446,9 +318,9 @@ After=network-online.target ollama.service
 Wants=network-online.target ollama.service
 
 [Service]
-User=pi
-WorkingDirectory=/home/pi/local_llm/bot
-ExecStart=/home/pi/local_llm/bot/.venv/bin/python bot.py
+User=ha1mp
+WorkingDirectory=/home/ha1mp/local_llm
+ExecStart=/home/ha1mp/local_llm/.venv/bin/python tlgrm_bot.py
 Restart=always
 RestartSec=10
 
@@ -456,7 +328,7 @@ RestartSec=10
 WantedBy=multi-user.target
 ```
 
-(Ha nem `pi` a felhasználóneved, a három helyen írd át.)
+Ha a botot előtte kézzel indítottad, állítsd le (`Ctrl+C`), mert két példány nem futhat egyszerre ugyanazzal a tokennel (`Conflict: terminated by other getUpdates request` hiba).
 
 ```bash
 sudo systemctl daemon-reload
@@ -471,7 +343,7 @@ Gyakori műveletek:
 
 | Mit | Parancs |
 |---|---|
-| bot újraindítása (pl. `.env` módosítás után) | `sudo systemctl restart llm-bot` |
+| bot újraindítása (pl. `.env` módosítás vagy `git pull` után) | `sudo systemctl restart llm-bot` |
 | bot napló | `journalctl -u llm-bot -n 100` |
 | Ollama napló | `journalctl -u ollama -n 100` |
 | betöltött modell, memóriahasználat | `ollama ps`, `free -h` |
@@ -491,6 +363,11 @@ Gyakori műveletek:
 | Elfogy a memória / a Pi lefagy | `free -h`; csökkentsd az `OLLAMA_CONTEXT_LENGTH`-ot 4096-ra, vagy használj kisebb modellt |
 | Egy rövid kérdésre is percekig tart, a válaszban angol „gondolkodás” és `</think>` látszik | gondolkodó modellváltozat fut (pl. sima `qwen3:4b`) → töltsd le az `-instruct` változatot, és állítsd be az `OLLAMA_MODEL`-ben |
 | Hosszú beszélgetés után lassul | a sok előzmény növeli a feldolgozandó szöveget: `/uj` parancs, vagy kisebb `HISTORY_MESSAGES` |
+| A modell elkezdett egy nagyon hosszú vagy ismétlődő választ | `/stop` (terminálban `Ctrl+C`) – a Pi azonnal felszabadul |
+| „a válasz a … tokenes hosszkorlát miatt megszakadt” | kérj rövidebb választ, vagy növeld a `MAX_TOKENS` értékét; ha közben „gondolkodás” is volt, lásd a `THINK` beállítást |
+| `Conflict: terminated by other getUpdates request` | két példány fut ugyanazzal a tokennel (pl. kézzel indított és systemd-s) – az egyiket állítsd le |
+| Induláskor „bemelegítés sikertelen” a naplóban | az Ollama még nem indult el (a bot ettől még működik, csak az első kérdés lassabb), vagy `nincs letöltve` esetén rossz az `OLLAMA_MODEL` név |
+| `ModuleNotFoundError` induláskor | nem a virtuális környezet Pythonja fut: `source .venv/bin/activate`, majd `pip install -r requirements.txt` |
 
 ---
 
@@ -506,5 +383,5 @@ Gyakori műveletek:
 
 Ez a bot a [TERV.md](TERV.md) szerinti architektúra első darabja. Ezután jön:
 1. a registry (`registry/*.yaml`) és az InfluxDB-adapter – szenzor-lekérdezések;
-2. a tool-hívó ciklus: a `ask_llm` függvény bővül eszközleírásokkal (`tools`), és a modell által kért függvényeket a bot hajtja végre;
+2. a tool-hívó ciklus: a `llm_chat.py` `ask_llm` függvénye bővül eszközleírásokkal (`tools`), és a modell által kért függvényeket a program hajtja végre – mivel ez a közös modul, a Telegram és a terminálos felület is egyszerre kapja meg;
 3. a vezérlési réteg megerősítő gombokkal, majd a gépi csatorna (REST, MQTT).

@@ -11,22 +11,14 @@ import logging
 import os
 import time
 
-import httpx
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.types import Message
+
+# A llm_chat importja tölti be a .env-et, ezért ennek a beállítások olvasása előtt kell lennie.
 import llm_chat
-from llm_chat import (
-    MAX_TOKENS,
-    MODEL,
-    OLLAMA_URL,
-    THINK,
-    ask_llm,
-    history,
-    http,
-    llm_lock,
-)
+from llm_chat import MODEL, ask_llm, history, http, llm_lock
 
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 ALLOWED = {
@@ -76,6 +68,15 @@ class TelegramStreamer:
         await self._show("⏳ …")
         self.last_text = ""  # az első valódi szöveg mindenképp felülírja
 
+    async def replace(self, text: str) -> None:
+        """Az aktuális (utolsó) üzenet teljes cseréje, pl. hibaüzenetre.
+
+        Így hiba esetén nem marad ott a „⏳ …” vagy a félkész szöveg.
+        """
+        self.offset = 0
+        self.last_text = ""
+        await self._show(text[:TELEGRAM_MAX])
+
     async def update(self, text: str, final: bool = False) -> None:
         now = time.monotonic()
         if not final and now - self.last_edit < EDIT_INTERVAL:
@@ -109,8 +110,17 @@ async def cmd_start(message: Message):
     await message.answer(
         "Szia! Lokális nyelvi modell vagyok a Raspberry Pi-n.\n"
         "Írj bármit, és válaszolok – a válasz írás közben jelenik meg.\n"
+        "/stop – a folyamatban lévő válasz megállítása\n"
         "/uj – új beszélgetés\n/info – rendszeradatok és az utolsó válasz sebessége"
     )
+
+
+@dp.message(Command("stop"))
+async def cmd_stop(message: Message):
+    if llm_chat.stop(message.chat.id):
+        log.info("megállítás kérve (chat %s)", message.chat.id)
+    else:
+        await message.answer("Nincs folyamatban lévő válasz.")
 
 
 @dp.message(Command("uj"))
@@ -121,23 +131,7 @@ async def cmd_new(message: Message):
 
 @dp.message(Command("info"))
 async def cmd_info(message: Message):
-    try:
-        ps = (await http.get(f"{OLLAMA_URL}/api/ps")).json().get("models", [])
-        loaded = ", ".join(m["name"] for m in ps) or "nincs betöltve"
-    except Exception as e:  # noqa: BLE001
-        loaded = f"Ollama nem elérhető ({e})"
-    try:
-        with open("/sys/class/thermal/thermal_zone0/temp") as f:
-            temp = f"{int(f.read()) / 1000:.1f} °C"
-    except OSError:
-        temp = "ismeretlen"
-    await message.answer(
-        f"Modell: {MODEL} (THINK={THINK or 'nincs megadva'})\n"
-        f"Memóriában: {loaded}\nCPU hőmérséklet: {temp}\n"
-        f"Max. válaszhossz: {MAX_TOKENS} token\n"
-        f"Előzmény: {len(history[message.chat.id])} üzenet\n\n"
-        f"Utolsó válasz:\n{llm_chat.last_stats}"
-    )
+    await message.answer(await llm_chat.system_info(message.chat.id))
 
 
 # --- szöveges üzenetek → LLM -----------------------------------------------
@@ -149,9 +143,9 @@ async def on_text(message: Message):
     await streamer.start()
     try:
         answer = await ask_llm(message.chat.id, message.text, streamer)
-    except (httpx.HTTPError, RuntimeError) as e:
+    except Exception as e:  # noqa: BLE001 – bármilyen hibánál cseréljük a „⏳ …” üzenetet
         log.exception("LLM hiba")
-        await message.answer(f"Hiba a nyelvi modell elérésekor: {type(e).__name__} {e}")
+        await streamer.replace(f"⚠️ Hiba a nyelvi modell elérésekor: {type(e).__name__} {e}")
         return
     await streamer.update(answer, final=True)
 
@@ -163,9 +157,12 @@ async def other(message: Message):
 
 async def main():
     log.info("indul: modell=%s, engedélyezett felhasználók=%s", MODEL, ALLOWED or "nincs")
+    # A modell betöltése a háttérben, hogy a bot közben már fogadhasson üzeneteket.
+    warmup_task = asyncio.create_task(llm_chat.warmup())
     try:
         await dp.start_polling(bot)
     finally:
+        warmup_task.cancel()
         await http.aclose()
 
 
