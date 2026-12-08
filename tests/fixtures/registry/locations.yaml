@@ -1,0 +1,30 @@
+# Helyek. A kulcs (pl. nappali) egyben az InfluxDB `room` tag értéke:
+# ékezet nélküli, kisbetűs ASCII (TERV.md 9.1).
+# Az aliases a természetes nyelvű kérdések felismeréséhez kell.
+
+locations:
+  nappali:
+    name: Nappali
+    aliases: [nagyszoba, living room]
+    floor: földszint
+    area_m2: 28
+    orientation: dél
+
+  haloszoba:
+    name: Hálószoba
+    aliases: [háló, hálóban]
+    floor: emelet
+
+  furdo:
+    name: Fürdőszoba
+    aliases: [fürdő, fürdőben]
+    floor: földszint
+
+  kint:
+    name: Kültér, északi fal
+    aliases: [kint, kültér, kinti, kinn]
+
+  haz:
+    name: Egész ház
+    aliases: [ház, lakás, otthon]
+    description: "Az egész házra vonatkozó mérések (pl. teljes fogyasztás)"

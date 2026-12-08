@@ -560,9 +560,9 @@ A hosszú időszakra vonatkozó kérdések (pl. „egy év alatt”) a `szenzoro
 | `environment` | `temperature` (°C), `humidity` (%), `pressure` (hPa), `co2` (ppm), `illuminance` (lx), `pm25` (µg/m³) | szobai hő-/páratartalom-mérő |
 | `energy` | `power` (W), `energy` (kWh, növekvő számláló), `voltage` (V), `current` (A) | Shelly mérő, okos dugalj |
 | `state` | `contact`, `occupancy`, `water_leak`, `relay`, `heating` – mind 0/1 | ablak nyitva, bojler be |
-| `device` | `battery` (%), `linkquality`, `rssi` (dBm) | eszközdiagnosztika, elérhetőség |
+| `device` | `battery` (%), `linkquality`, `rssi` (dBm), `cpu_temperature` (°C) | eszközdiagnosztika, elérhetőség, a Pi CPU-hőmérséklete |
 
-A Pi saját adatai a Telegraf beépített measurementjeiben maradnak (`cpu`, `mem`, `disk`, `temp`).
+A Pi CPU-hőmérsékletét a Telegraf `inputs.temp` pluginje gyűjti, és beíráskor átnevezi a sémára: `device,room=haz,sensor_id=raspberrypi cpu_temperature=…` – így a registryben ugyanúgy szenzor, mint a többi. A Pi többi rendszeradata (`cpu`, `mem`, `disk`) a Telegraf beépített measurementjeiben marad.
 
 **Tagek** – csak ez a kettő, mindenhol kötelező:
 

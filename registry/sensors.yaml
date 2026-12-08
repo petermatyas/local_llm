@@ -1,0 +1,33 @@
+# Szenzorok. Új szenzor felvétele után ellenőrizd:  python registry_loader.py
+#
+# Kulcs: <hely>.<mennyiség magyarul>, pl. nappali.homerseklet – az LLM ezt látja.
+# query: hol van az adat az InfluxDB-ben (TERV.md 9.1):
+#   measurement: environment | energy | state | device
+#   field:       angol mezőnév (temperature, humidity, power, contact, …)
+#   tags:        room (= a hely kulcsa) és sensor_id (az eszköz neve)
+# A betöltő ellenőrzi, hogy a measurement/field páros a sémában szerepel-e,
+# a mértékegység illik-e hozzá, és a room tag egyezik-e a hellyel.
+
+sensors:
+  haz.pi_cpu_homerseklet:
+    name: Raspberry Pi CPU-hőmérséklet
+    aliases: [pi hőmérséklet, processzor hőmérséklet, milyen meleg a pi]
+    quantity: cpu_temperature
+    unit: "°C"
+    location: haz
+    device:
+      model: Raspberry Pi 5 (Active Cooler)
+      protocol: local
+      gateway: telegraf          # inputs.temp, átnevezve a device measurementbe (TERV.md 9.1)
+    source: influx_haz
+    query:
+      measurement: device
+      field: cpu_temperature
+      tags: { room: haz, sensor_id: raspberrypi }
+    sampling: 30s
+    valid_range: [0, 100]
+    thresholds:
+      warn_above: 75
+      note: "80 °C felett a Pi visszaveszi az órajelet (throttling), 85 °C-nál erősen lassul"
+    availability: { expected_interval: 2m }
+    notes: "LLM-válasz közben (100% CPU) 10–20 fokkal is megemelkedhet."

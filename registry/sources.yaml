@@ -1,0 +1,19 @@
+# Adatforrások. A titkok (tokenek, jelszavak) NEM ide kerülnek, hanem a .env-be:
+# itt csak a környezeti változó nevét adod meg (token_env).
+#
+# Bármely szöveges értékben használható ${VALTOZO} vagy ${VALTOZO:-alapérték}:
+# így ugyanez a fájl működik a fejlesztő gépen (helyi teszt-InfluxDB) és a Pi-n
+# (valódi InfluxDB) is – csak a .env különbözik.
+
+sources:
+  influx_haz:
+    type: influxdb2
+    description: "Otthoni szenzoradatok, 10 s – 1 perc felbontás (külön szerveren)"
+    url: "${INFLUX_URL:-http://localhost:8086}"
+    org: "${INFLUX_ORG:-otthon}"
+    bucket: szenzorok              # nyers adat, 365 nap
+    bucket_hourly: szenzorok_1h    # óránkénti mean/min/max, korlátlan (TERV.md 9.1)
+    token_env: INFLUX_TOKEN
+    read_only: true
+    retention: 365d
+    timezone: Europe/Budapest

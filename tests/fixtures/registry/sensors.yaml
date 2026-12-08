@@ -1,0 +1,154 @@
+# TESZT-REGISTRY a tests/test_registry.py számára – ne a valódi registryt írd át ez alapján.
+# Szándékosan sokféle szenzor (mind a négy measurement), hogy a hibás esetek tesztelhetők legyenek.
+#
+# Kulcs: <hely>.<mennyiség magyarul>, pl. nappali.homerseklet – az LLM ezt látja.
+# query: hol van az adat az InfluxDB-ben (TERV.md 9.1):
+#   measurement: environment | energy | state | device
+#   field:       angol mezőnév (temperature, humidity, power, contact, …)
+#   tags:        room (= a hely kulcsa) és sensor_id (az eszköz neve)
+# A betöltő ellenőrzi, hogy a measurement/field páros a sémában szerepel-e,
+# a mértékegység illik-e hozzá, és a room tag egyezik-e a hellyel.
+
+sensors:
+  nappali.homerseklet:
+    name: Nappali hőmérséklet
+    aliases: [nappali hőfok, hány fok van a nappaliban]
+    quantity: temperature
+    unit: "°C"
+    location: nappali
+    device:
+      model: Sonoff SNZB-02D
+      protocol: zigbee
+      gateway: zigbee2mqtt
+      battery: true
+      placement: "könyvespolc, 1,5 m magasan, ablaktól 3 m"
+    source: influx_haz
+    query:
+      measurement: environment
+      field: temperature
+      tags: { room: nappali, sensor_id: nappali_th }
+    sampling: 60s
+    valid_range: [5, 40]
+    accuracy: "±0.2 °C"
+    availability: { expected_interval: 5m }
+    notes: "Délután 14–16 óra között a napsütés 1–2 fokkal megemelheti."
+
+  nappali.paratartalom:
+    name: Nappali páratartalom
+    quantity: humidity
+    unit: "%"
+    location: nappali
+    source: influx_haz
+    query:
+      measurement: environment
+      field: humidity
+      tags: { room: nappali, sensor_id: nappali_th }
+    sampling: 60s
+    valid_range: [0, 100]
+    availability: { expected_interval: 5m }
+
+  haloszoba.homerseklet:
+    name: Hálószoba hőmérséklet
+    quantity: temperature
+    unit: "°C"
+    location: haloszoba
+    source: influx_haz
+    query:
+      measurement: environment
+      field: temperature
+      tags: { room: haloszoba, sensor_id: haloszoba_th }
+    sampling: 60s
+    valid_range: [5, 40]
+    availability: { expected_interval: 5m }
+
+  haloszoba.co2:
+    name: Hálószoba CO2
+    aliases: [levegőminőség a hálóban, szén-dioxid]
+    quantity: co2
+    unit: ppm
+    location: haloszoba
+    source: influx_haz
+    query:
+      measurement: environment
+      field: co2
+      tags: { room: haloszoba, sensor_id: haloszoba_co2 }
+    sampling: 60s
+    valid_range: [350, 5000]
+    thresholds: { warn_above: 1200, note: "1200 ppm felett szellőztetni kell" }
+    availability: { expected_interval: 5m }
+
+  furdo.paratartalom:
+    name: Fürdő páratartalom
+    quantity: humidity
+    unit: "%"
+    location: furdo
+    source: influx_haz
+    query:
+      measurement: environment
+      field: humidity
+      tags: { room: furdo, sensor_id: furdo_th }
+    sampling: 60s
+    valid_range: [0, 100]
+    thresholds: { warn_above: 75, note: "75% felett penészveszély, szellőztetni kell" }
+    availability: { expected_interval: 5m }
+
+  kint.homerseklet:
+    name: Kinti hőmérséklet
+    aliases: [kinti hőfok, hány fok van kint]
+    quantity: temperature
+    unit: "°C"
+    location: kint
+    source: influx_haz
+    query:
+      measurement: environment
+      field: temperature
+      tags: { room: kint, sensor_id: kint_th }
+    sampling: 60s
+    valid_range: [-30, 45]
+    availability: { expected_interval: 5m }
+    notes: "Északi falon, közvetlen napfény nem éri."
+
+  haz.teljesitmeny:
+    name: Teljes ház fogyasztás
+    aliases: [fogyasztás, mennyi áramot használunk]
+    quantity: power
+    unit: W
+    location: haz
+    device: { model: Shelly Pro 3EM, protocol: wifi }
+    source: influx_haz
+    query:
+      measurement: energy
+      field: power
+      tags: { room: haz, sensor_id: haz_3em }
+    sampling: 10s
+    valid_range: [0, 20000]
+    availability: { expected_interval: 1m }
+
+  haz.energia:
+    name: Teljes ház energiamérő állása
+    aliases: [villanyóra, mérőállás]
+    quantity: energy
+    unit: kWh
+    location: haz
+    source: influx_haz
+    query:
+      measurement: energy
+      field: energy
+      tags: { room: haz, sensor_id: haz_3em }
+    sampling: 60s
+    availability: { expected_interval: 5m }
+    notes: "Folyamatosan növő számláló; a fogyasztás két időpont különbsége."
+
+  nappali.ablak:
+    name: Nappali ablak
+    aliases: [nyitva van az ablak]
+    quantity: contact
+    unit: ""
+    location: nappali
+    source: influx_haz
+    query:
+      measurement: state
+      field: contact
+      tags: { room: nappali, sensor_id: nappali_ablak }
+    states: { 0: zárva, 1: nyitva }
+    availability: { expected_interval: 1h }
