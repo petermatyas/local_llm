@@ -12,6 +12,8 @@
 | Nyelv | **magyar, de lehet tökéletlen** | a tool-hívás pontossága az elsődleges → Qwen3 4B; a Gemma csak összehasonlításra |
 | Eszközvezérlés | **igen, már az elején** | `device_control` eszköz az 1. verziótól, engedélyezett-lista + megerősítés |
 | WhatsApp | **nem kell, elég a Telegram** | kimarad; az adapter-réteg miatt később hozzáadható |
+| InfluxDB-séma | **4 measurement, `room` + `sensor_id` tag, angol fieldnevek; nyers adat 365 nap, óránkénti összesítés korlátlan** | részletek: 9.1 pont |
+| Fejlesztés | **a Windows-PC-n, a kód git-en / ssh-n kerül a Pi-re; a két gép nem éri el egymást** | fejlesztéshez helyi teszt-InfluxDB (Docker) mintaadattal |
 
 ---
 
@@ -289,7 +291,7 @@ sensors:
     query:                     # hogyan találja meg az adapter
       measurement: environment
       field: temperature
-      tags: { room: nappali }
+      tags: { room: nappali, sensor_id: nappali_th }
     live: { source: mqtt_haz, topic: zigbee2mqtt/nappali_th, json_path: temperature }
     sampling: 60s
     valid_range: [5, 40]       # ezen kívül hibás adatnak tekintjük
@@ -306,7 +308,7 @@ sensors:
     unit: "%"
     location: furdo
     source: influx_haz
-    query: { measurement: environment, field: humidity, tags: { room: furdo } }
+    query: { measurement: environment, field: humidity, tags: { room: furdo, sensor_id: furdo_th } }
     thresholds: { warn_above: 75, note: "75% felett penészveszély, szellőztetni kell" }
 
   haz.halozati_teljesitmeny:
@@ -316,7 +318,7 @@ sensors:
     location: haz
     device: { model: Shelly Pro 3EM, protocol: wifi, url: http://192.168.1.31, api_docs: docs/shelly_pro3em.md }
     source: influx_haz
-    query: { measurement: energy, field: total_power }
+    query: { measurement: energy, field: power, tags: { room: haz, sensor_id: haz_3em } }
     derived:                   # számított mennyiség, kód állítja elő
       daily_energy_kwh: { method: integrate, unit: kWh }
 ```
@@ -538,7 +540,60 @@ Példák, amit így tudni fog:
 - Zigbee relék, termosztátfejek (Zigbee2MQTT `/set` topic)
 - Saját ESP32 (ESPHome MQTT módban, vagy saját firmware)
 
-**Javasolt gyűjtési lánc** (Home Assistant nélkül): szenzor → (Zigbee2MQTT / ESPHome / Shelly / Tasmota) → **MQTT (Mosquitto)** → **Telegraf** (`mqtt_consumer` input) → **InfluxDB 2.x**. Ugyanaz a broker szolgálja a gépi csatornát és a vezérlést is. Egységes measurement/tag séma (pl. `environment` measurement, `room`, `sensor_id` tag), mert ez nagyban egyszerűsíti a registryt.
+**Javasolt gyűjtési lánc** (Home Assistant nélkül): szenzor → (Zigbee2MQTT / ESPHome / Shelly / Tasmota) → **MQTT (Mosquitto)** → **Telegraf** (`mqtt_consumer` input) → **InfluxDB 2.x**. Ugyanaz a broker szolgálja a gépi csatornát és a vezérlést is. Egységes measurement/tag séma (lásd 9.1), mert ez nagyban egyszerűsíti a registryt.
+
+### 9.1 InfluxDB-séma
+
+**Bucketek**
+
+| Bucket | Tartalom | Megőrzés |
+|---|---|---|
+| `szenzorok` | nyers adat, ahogy beérkezik (10 s – 1 perc) | 365 nap |
+| `szenzorok_1h` | óránkénti `mean` / `min` / `max`, InfluxDB-task számolja | korlátlan |
+
+A hosszú időszakra vonatkozó kérdések (pl. „egy év alatt”) a `szenzorok_1h` bucketből olvasnak, hogy a Pi-nek ne kelljen milliós pontszámot feldolgoznia.
+
+**Measurementek** – rögzített lista, új measurement csak tervmódosítással:
+
+| Measurement | Fieldek (mértékegység) | Példa |
+|---|---|---|
+| `environment` | `temperature` (°C), `humidity` (%), `pressure` (hPa), `co2` (ppm), `illuminance` (lx), `pm25` (µg/m³) | szobai hő-/páratartalom-mérő |
+| `energy` | `power` (W), `energy` (kWh, növekvő számláló), `voltage` (V), `current` (A) | Shelly mérő, okos dugalj |
+| `state` | `contact`, `occupancy`, `water_leak`, `relay`, `heating` – mind 0/1 | ablak nyitva, bojler be |
+| `device` | `battery` (%), `linkquality`, `rssi` (dBm) | eszközdiagnosztika, elérhetőség |
+
+A Pi saját adatai a Telegraf beépített measurementjeiben maradnak (`cpu`, `mem`, `disk`, `temp`).
+
+**Tagek** – csak ez a kettő, mindenhol kötelező:
+
+| Tag | Érték | Példa |
+|---|---|---|
+| `room` | a `locations.yaml` kulcsa | `nappali`, `haloszoba`, `furdo`, `kint`, `haz` |
+| `sensor_id` | az eszköz egyedi neve | `nappali_th`, `furdo_th`, `haz_3em` |
+
+**Szabályok**
+- Minden számérték **float** – az InfluxDB elutasítja az írást, ha egy field típusa megváltozik (pl. egyszer `21`, máskor `21.5`). A Telegraf-konfig ezt kikényszeríti.
+- Az állapotok **0/1 számok**, nem bool: az átlaguk megadja, az idő hányad részében volt nyitva / bekapcsolva.
+- Nevek: ékezet nélküli, kisbetűs ASCII. A fieldnevek **angolok** (ahogy a Zigbee2MQTT / ESPHome / Shelly küldi, nem kell átnevezni); a magyar nevek, szinonimák és mértékegységek a registryben vannak.
+- A mértékegységet a field neve határozza meg (`temperature` mindig °C, `power` mindig W).
+- Az időbélyeget a Telegraf adja beérkezéskor, másodperces pontossággal.
+
+**Példa (line protocol)**
+
+```
+environment,room=nappali,sensor_id=nappali_th temperature=21.4,humidity=48.0
+device,room=nappali,sensor_id=nappali_th battery=87.0,linkquality=120.0
+energy,room=haz,sensor_id=haz_3em power=1350.0,energy=4521.7
+state,room=nappali,sensor_id=nappali_ablak contact=1.0
+```
+
+**MQTT-topicok** – a Telegraf a topicból tölti ki a `room` és `sensor_id` tageket, így új szenzorhoz elég jól elnevezni:
+
+| Forrás | Topic | Megjegyzés |
+|---|---|---|
+| Zigbee2MQTT | `zigbee2mqtt/<room>/<sensor_id>` | az eszköz neve a Z2M-ben `nappali/nappali_th` (a perjelből altopic lesz) |
+| saját ESP32 / ESPHome | `otthon/<room>/<sensor_id>` (JSON) | |
+| Shelly | saját topicszerkezet | külön Telegraf-szabály, az első Shelly bekötésekor |
 
 ---
 
