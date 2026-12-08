@@ -1,0 +1,41 @@
+# A benchmark.py beállításai. Futtatás:  python benchmark.py
+# (másik konfiggal:  python benchmark.py masik.toml)
+
+# Tesztelendő modellek. Üres lista = az összes letöltött modell (ollama list).
+models = [
+    # "qwen3:4b-instruct",
+    # "gemma4:e2b",
+]
+
+# A válasz maximális hossza tokenben (a gondolkodás is beleszámít).
+max_tokens = 512
+
+# 0 = determinisztikusabb, a modellek válaszai jobban összevethetők.
+temperature = 0.0
+
+# Gondolkodás: "auto" = nem állítjuk (a modell alapértelmezése), true = be, false = ki.
+think = false
+
+# Eszközök (dátum/idő, időjárás) engedélyezése – a dátum/időjárás kérdésekhez kell.
+tools = true
+
+# true = a modell a tesztje után a memóriában marad (alapból kivesszük, hogy a
+# következő modell ne versenyezzen vele a RAM-ért).
+keep_loaded = false
+
+# Az eredmények mappája (relatív útvonal a benchmark.py mappájához képest).
+output_dir = "benchmark_results"
+
+# A kérdések – mindegyiket külön, előzmény nélkül kapja meg minden modell.
+questions = [
+    "Mi Magyarország fővárosa, és körülbelül hányan laknak ott?",
+    "Mi Magyarország legmagasabb pontja, és hány méter magas?",
+    "Magyarázd el egy tízévesnek két-három mondatban, miért kék az ég!",
+    "Egy boltban az alma kilója 450 Ft. Mennyibe kerül 2,5 kg alma? Írd le a számolást is!",
+    "Írj egy rövid, négysoros verset a télről!",
+    "Sorolj fel három tippet, hogyan lehet energiát spórolni otthon!",
+    "Fordítsd le angolra: \"Holnap reggel korán indulunk a hegyekbe kirándulni.\"",
+    "Írj egy Python függvényt, ami eldönti egy számról, hogy prímszám-e!",
+    "Milyen nap van ma?",
+    "Holnap milyen lesz az időjárás?",
+]
