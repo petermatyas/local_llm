@@ -661,5 +661,4 @@ Az eredeti nyitott kérdések lezárva – lásd a dokumentum elején a „Rögz
 
 Még pontosítandó (a megvalósítás közben):
 - Mely konkrét eszközök kerüljenek az `actuators.yaml`-be az első körben, és melyiknél engedett a gépi (ESP32) vezérlés megerősítés nélkül.
-- A meglévő InfluxDB séma (measurement / field / tag nevek) – ehhez igazodik a `sensors.yaml`.
 - Fut-e már MQTT broker, vagy a Pi-n induljon új Mosquitto.

@@ -4,6 +4,7 @@ Amit megcsinál (többször futtatható, ami már megvan, azt nem hozza létre �
     1. a `szenzorok` bucket (365 nap) és a `szenzorok_1h` bucket (korlátlan)
     2. az óránkénti összesítő task: mean / min / max → szenzorok_1h, `agg` taggel
     3. a botnak egy CSAK OLVASÁSI jogú token a két bucketre
+    4. a Telegrafnak egy CSAK ÍRÁSI jogú token a `szenzorok` bucketre
 
 Beállítások a .env-ből:
     INFLUX_URL          pl. http://localhost:8086
@@ -12,7 +13,8 @@ Beállítások a .env-ből:
                         a bot NEM ezt használja
 
 Futtatás:  python influx_setup.py
-A kiírt olvasási tokent írd a bot .env fájljába: INFLUX_TOKEN=...
+A kiírt olvasási tokent írd a bot .env fájljába (INFLUX_TOKEN=...),
+az írási tokent a Telegraf beállításai közé (INFLUX_WRITE_TOKEN=..., TELEPITES.md 10.).
 """
 import os
 import sys
@@ -28,7 +30,8 @@ RAW_BUCKET = "szenzorok"
 RAW_RETENTION_S = 365 * 24 * 3600
 HOURLY_BUCKET = "szenzorok_1h"
 TASK_NAME = "szenzorok_1h"
-TOKEN_DESCRIPTION = "local_llm bot (csak olvasás)"
+READ_TOKEN = "local_llm bot (csak olvasás)"
+WRITE_TOKEN = "telegraf (csak írás, szenzorok)"
 MEASUREMENTS = ["environment", "energy", "state", "device"]
 
 
@@ -102,21 +105,26 @@ class Influx:
             self._check(self.http.post("/api/v2/tasks", json={"orgID": self.org_id, "flux": flux}))
             print(f"  task létrehozva: {name}")
 
-    def ensure_read_token(self, bucket_ids: list[str]) -> str | None:
+    def ensure_token(self, description: str, action: str, bucket_ids: list[str]) -> str | None:
+        """Token a megadott bucketekre, csak `action` ("read" / "write") joggal.
+
+        A leírás alapján ismeri fel a korábban létrehozottat; ha annak az értékét
+        az InfluxDB nem adja vissza, None.
+        """
         auths = self._check(self.http.get(
             "/api/v2/authorizations", params={"orgID": self.org_id})).json()["authorizations"]
         for a in auths:
-            if a.get("description") == TOKEN_DESCRIPTION:
-                print("  olvasási token megvan")
+            if a.get("description") == description:
+                print(f"  token megvan: {description}")
                 return a.get("token")
         a = self._check(self.http.post("/api/v2/authorizations", json={
             "orgID": self.org_id,
-            "description": TOKEN_DESCRIPTION,
-            "permissions": [{"action": "read",
+            "description": description,
+            "permissions": [{"action": action,
                              "resource": {"type": "buckets", "id": bid, "orgID": self.org_id}}
                             for bid in bucket_ids],
         })).json()
-        print("  olvasási token létrehozva")
+        print(f"  token létrehozva: {description}")
         return a.get("token")
 
     def query(self, flux: str) -> str:
@@ -164,17 +172,21 @@ def main() -> int:
         raw = db.ensure_bucket(RAW_BUCKET, RAW_RETENTION_S)
         hourly = db.ensure_bucket(HOURLY_BUCKET, 0)
         db.ensure_task(TASK_NAME, TASK_FLUX)
-        token = db.ensure_read_token([raw, hourly])
+        read = db.ensure_token(READ_TOKEN, "read", [raw, hourly])
+        write = db.ensure_token(WRITE_TOKEN, "write", [raw])
     except (RuntimeError, httpx.HTTPError) as e:
         print(f"HIBA: {e}")
         return 1
-    print()
-    if token:
-        print(f"A bot .env fájljába:\nINFLUX_TOKEN={token}")
-    else:
-        print(f"Az olvasási token már korábban elkészült, de az értéke nem kérdezhető le.\n"
-              f"Ha nincs meg, töröld a(z) „{TOKEN_DESCRIPTION}” tokent a webes felületen\n"
-              "(Load Data → API Tokens), és futtasd újra ezt a szkriptet.")
+    for desc, value, where in ((READ_TOKEN, read, "A bot .env fájljába (a Pi-n):\nINFLUX_TOKEN="),
+                               (WRITE_TOKEN, write, "A Telegraf beállításai közé (/etc/default/telegraf):\n"
+                                                    "INFLUX_WRITE_TOKEN=")):
+        print()
+        if value:
+            print(f"{where}{value}")
+        else:
+            print(f"A(z) „{desc}” token már korábban elkészült, de az értéke nem kérdezhető le.\n"
+                  "Ha nincs meg, töröld a webes felületen (Load Data → API Tokens),\n"
+                  "és futtasd újra ezt a szkriptet.")
     return 0
 
 

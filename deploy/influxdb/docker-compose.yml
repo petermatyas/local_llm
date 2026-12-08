@@ -1,0 +1,26 @@
+# Éles InfluxDB 2.7 a külön gépen (nem a Pi-n). Leírás: TELEPITES.md 10. pont.
+#
+#   cp .env.example .env && chmod 600 .env && nano .env   # jelszó és admin token
+#   docker compose up -d
+#
+# Webes felület: http://<influx-gep>:8086
+# Utána a Pi-n: influx_setup.py (bucketek, óránkénti task, tokenek).
+
+services:
+  influxdb:
+    image: influxdb:2.7
+    container_name: influxdb
+    ports:
+      - "8086:8086"               # a helyi hálózaton érhető el (a Pi innen olvas, a Telegraf ide ír)
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup        # csak az első indításkor, üres adatkönyvtárnál számít
+      DOCKER_INFLUXDB_INIT_USERNAME: admin
+      DOCKER_INFLUXDB_INIT_PASSWORD: ${INFLUX_ADMIN_PASSWORD:?hiányzik a .env-ből}
+      DOCKER_INFLUXDB_INIT_ORG: otthon
+      DOCKER_INFLUXDB_INIT_BUCKET: szenzorok
+      DOCKER_INFLUXDB_INIT_RETENTION: 365d
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUX_ADMIN_TOKEN:?hiányzik a .env-ből}
+    volumes:
+      - ./data:/var/lib/influxdb2
+      - ./config:/etc/influxdb2
+    restart: unless-stopped
