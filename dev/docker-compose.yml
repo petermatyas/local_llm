@@ -1,0 +1,30 @@
+# Helyi teszt-InfluxDB CSAK a fejlesztő géphez (a valódi a Pi melletti külön gépen fut).
+#
+#   docker compose -f dev/docker-compose.yml up -d     # indítás
+#   docker compose -f dev/docker-compose.yml down      # leállítás (az adat megmarad)
+#   docker compose -f dev/docker-compose.yml down -v   # leállítás + adat törlése
+#
+# Webes felület: http://localhost:8086  (admin / fejleszto-jelszo)
+# Utána:  python influx_setup.py  és  python dev/seed_influx.py
+
+services:
+  influxdb:
+    image: influxdb:2.7
+    container_name: local_llm_influx_dev
+    ports:
+      - "127.0.0.1:8086:8086"      # csak erről a gépről érhető el
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: admin
+      DOCKER_INFLUXDB_INIT_PASSWORD: fejleszto-jelszo
+      DOCKER_INFLUXDB_INIT_ORG: otthon
+      DOCKER_INFLUXDB_INIT_BUCKET: szenzorok
+      DOCKER_INFLUXDB_INIT_RETENTION: 365d
+      # rögzített admin token – csak a helyi teszt-adatbázishoz, élesben SOHA
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: dev-admin-token-csak-helyi-teszthez
+    volumes:
+      - influx_data:/var/lib/influxdb2
+    restart: unless-stopped
+
+volumes:
+  influx_data:
