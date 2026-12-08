@@ -30,7 +30,7 @@ SYSTEM_PROMPT = (
     "Te egy otthoni asszisztens vagy, ami egy Raspberry Pi-n fut. "
     "Mindig magyarul válaszolj, röviden és lényegre törően, "
     "legfeljebb néhány mondatban, hacsak a felhasználó nem kér részletes választ. "
-    "Ha a válaszhoz aktuális adat kell (dátum, idő, időjárás), hívd meg a megfelelő "
+    "Ha a válaszhoz aktuális adat kell (dátum, idő, időjárás, otthoni szenzorok), hívd meg a megfelelő "
     "eszközt, és csak az eszköz által visszaadott adatokra támaszkodj. "
     "Ha nem tudsz valamit, mondd meg őszintén, ne találj ki adatot."
 )
@@ -130,7 +130,7 @@ async def system_info(chat_id: int) -> str:
             temp = f"{int(f.read()) / 1000:.1f} °C"
     except OSError:
         temp = "ismeretlen"
-    tool_names = ", ".join(tools.TOOLS) if TOOLS_ENABLED else "kikapcsolva"
+    tool_names = ", ".join(tools.names()) if TOOLS_ENABLED else "kikapcsolva"
     return (
         f"Modell: {MODEL} (THINK={THINK or 'nincs megadva'})\n"
         f"Memóriában: {loaded}\n"

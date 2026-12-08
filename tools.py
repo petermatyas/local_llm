@@ -57,31 +57,48 @@ _weather_cache: dict[tuple[float, float], tuple[float, dict]] = {}
 @dataclass
 class Tool:
     name: str
-    description: str
+    description: str | Callable[[], str]
     parameters: dict
     label: str                                   # mit írjon ki a felület hívás közben
     func: Callable[..., Awaitable[Any]]
+    available: Callable[[], bool] | None = None  # None = mindig elérhető
+
+    def is_available(self) -> bool:
+        return self.available is None or self.available()
 
 
 TOOLS: dict[str, Tool] = {}
 
 
-def tool(name: str, description: str, parameters: dict, label: str):
+def tool(name: str, description: str | Callable[[], str], parameters: dict, label: str,
+         available: Callable[[], bool] | None = None):
+    """Eszköz regisztrálása. A leírás függvény is lehet (pl. a registryből épített
+    szenzorlistával); az `available` False-ra az eszközt a modell nem kapja meg."""
     def register(func):
-        TOOLS[name] = Tool(name, description, parameters, label, func)
+        TOOLS[name] = Tool(name, description, parameters, label, func, available)
         return func
     return register
 
 
 def schemas() -> list[dict]:
-    """Az eszközök leírása az Ollama /api/chat `tools` mezőjéhez."""
+    """Az elérhető eszközök leírása az Ollama /api/chat `tools` mezőjéhez."""
     return [
         {
             "type": "function",
-            "function": {"name": t.name, "description": t.description, "parameters": t.parameters},
+            "function": {
+                "name": t.name,
+                "description": t.description() if callable(t.description) else t.description,
+                "parameters": t.parameters,
+            },
         }
         for t in TOOLS.values()
+        if t.is_available()
     ]
+
+
+def names() -> list[str]:
+    """Az éppen elérhető eszközök neve."""
+    return [t.name for t in TOOLS.values() if t.is_available()]
 
 
 def label(name: str) -> str:
@@ -92,8 +109,9 @@ def label(name: str) -> str:
 async def call(name: str, args: Any) -> str:
     """Eszköz végrehajtása; az eredmény JSON szöveg, hiba esetén {"error": ...}."""
     t = TOOLS.get(name)
-    if t is None:
-        return json.dumps({"error": f"ismeretlen eszköz: {name}"}, ensure_ascii=False)
+    if t is None or not t.is_available():
+        return json.dumps({"error": f"ismeretlen vagy nem elérhető eszköz: {name}"},
+                          ensure_ascii=False)
     if isinstance(args, str):
         try:
             args = json.loads(args) if args.strip() else {}
@@ -116,6 +134,7 @@ async def call(name: str, args: Any) -> str:
 
 async def aclose() -> None:
     await _http.aclose()
+    await sensor_tools.aclose()
 
 
 # --- segédfüggvények ----------------------------------------------------------
@@ -296,3 +315,8 @@ async def get_weather(days_ahead: int = 0, location: str | None = None) -> dict:
         result["hourly"] = parts
     result["source"] = "Open-Meteo"
     return result
+
+
+# A szenzor-eszközök (get_latest, get_range) külön modulban vannak; az import
+# regisztrálja őket. A fájl végén, mert a sensor_tools a fenti `tool`-t használja.
+import sensor_tools  # noqa: E402

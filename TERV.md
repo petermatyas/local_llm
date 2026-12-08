@@ -553,7 +553,7 @@ Példák, amit így tudni fog:
 
 A hosszú időszakra vonatkozó kérdések (pl. „egy év alatt”) a `szenzorok_1h` bucketből olvasnak, hogy a Pi-nek ne kelljen milliós pontszámot feldolgoznia.
 
-A `szenzorok_1h` pontjai ugyanazt a measurementet, fieldet és `room` / `sensor_id` taget kapják, mint a nyers adat, plusz egy `agg` taget (`mean` | `min` | `max`), így a registry lekérdezése mindkét bucketre ugyanaz. A bucketeket, a taskot és a bot csak olvasási jogú tokenjét az `influx_setup.py` hozza létre (fejlesztői és éles gépen is ugyanaz); fejlesztéshez helyi InfluxDB: `dev/docker-compose.yml`, mintaadat: `dev/seed_influx.py`.
+A `szenzorok_1h` pontjai ugyanazt a measurementet, fieldet és `room` / `sensor_id` taget kapják, mint a nyers adat, plusz egy `agg` taget (`mean` | `min` | `max`); az időbélyeg az óra eleje. Így a registry lekérdezése mindkét bucketre ugyanaz. A bucketeket, a taskot és a bot csak olvasási jogú tokenjét az `influx_setup.py` hozza létre (fejlesztői és éles gépen is ugyanaz); fejlesztéshez helyi InfluxDB: `dev/docker-compose.yml`, mintaadat: `dev/seed_influx.py`.
 
 **Measurementek** – rögzített lista, új measurement csak tervmódosítással:
 

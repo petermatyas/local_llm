@@ -206,6 +206,10 @@ async def ask(model: str, no: int, question: str, cfg: Config) -> Result:
                 name = fn.get("name", "")
                 result = await tools.call(name, fn.get("arguments") or {})
                 messages.append({"role": "tool", "tool_name": name, "content": result})
+                args = fn.get("arguments") or {}
+                if isinstance(args, dict) and args:   # a paraméterek is látszódjanak
+                    name += "(" + ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}"
+                                            for k, v in args.items()) + ")"
                 res.tools_used.append(name)
     except Exception as e:  # noqa: BLE001 – a hiba a táblázatba kerül, a teszt megy tovább
         res.error = f"{type(e).__name__}: {e}"

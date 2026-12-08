@@ -38,6 +38,7 @@ def aggregate_flux(range_expr: str) -> str:
     Az eredmény ugyanazokkal a measurement / field / room / sensor_id értékekkel
     kerül át, plusz egy `agg` taggel (mean | min | max) – így a registry
     lekérdezése mindkét bucketre ugyanaz, csak az `agg` szűrés jön hozzá.
+    Az időbélyeg az óra ELEJE (a 10:00-s pont a 10:00–11:00 közötti órát jelenti).
     """
     filt = " or ".join(f'r._measurement == "{m}"' for m in MEASUREMENTS)
     parts = [f'data = from(bucket: "{RAW_BUCKET}")\n'
@@ -45,7 +46,8 @@ def aggregate_flux(range_expr: str) -> str:
              f'  |> filter(fn: (r) => {filt})\n']
     for fn in ("mean", "min", "max"):
         parts.append(f'data\n'
-                     f'  |> aggregateWindow(every: 1h, fn: {fn}, createEmpty: false)\n'
+                     f'  |> aggregateWindow(every: 1h, fn: {fn}, createEmpty: false,'
+                     f' timeSrc: "_start")\n'
                      f'  |> set(key: "agg", value: "{fn}")\n'
                      f'  |> to(bucket: "{HOURLY_BUCKET}")\n')
     return "\n".join(parts)
