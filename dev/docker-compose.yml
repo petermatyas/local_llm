@@ -1,4 +1,4 @@
-# Helyi teszt-InfluxDB CSAK a fejlesztő géphez (a valódi a Pi melletti külön gépen fut).
+# Helyi teszt-InfluxDB CSAK a fejlesztő géphez (a valódi a Pi-n fut, TELEPITES.md 10.).
 #
 #   docker compose -f dev/docker-compose.yml up -d     # indítás
 #   docker compose -f dev/docker-compose.yml down      # leállítás (az adat megmarad)

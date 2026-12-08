@@ -1,6 +1,6 @@
 # Telepítési útmutató – lokális LLM + Telegram bot Raspberry Pi 5-ön
 
-Ez az útmutató a terv ([TERV.md](TERV.md)) első lépését írja le: egy Raspberry Pi 5-ön futó lokális nyelvi modellt, amellyel Telegramon lehet beszélgetni. A 10. pont az első szenzoradatot (a Pi CPU-hőmérsékletét) is beköti egy külön gépen futó InfluxDB-n keresztül. Vezérlés **még nincs** benne, az erre épül rá később.
+Ez az útmutató a terv ([TERV.md](TERV.md)) első lépését írja le: egy Raspberry Pi 5-ön futó lokális nyelvi modellt, amellyel Telegramon lehet beszélgetni. A 10. pont az első szenzoradatot (a Pi CPU-hőmérsékletét) is beköti a szintén a Pi-n futó InfluxDB-n keresztül. Vezérlés **még nincs** benne, az erre épül rá később.
 
 A végeredmény:
 - Ollama szolgáltatás a Pi-n, a **Qwen3 4B** modellel, folyamatosan memóriában tartva;
@@ -187,7 +187,7 @@ A program Python fájljai a repó gyökerében vannak:
 | `tools.py` | a modell által hívható eszközök (dátum/idő, időjárás) – lásd 5.1 |
 | `sensor_tools.py`, `influx_reader.py` | szenzor-lekérdező eszközök és az InfluxDB-olvasó – lásd 10. pont |
 | `registry_loader.py`, `registry/*.yaml` | a szenzorok leírása (mi hol mér, milyen mértékegységben) és annak ellenőrzése |
-| `influx_setup.py` | az InfluxDB egyszeri előkészítése (10.2) |
+| `influx_setup.py` | az InfluxDB egyszeri előkészítése (10.3) |
 | `tlgrm_bot.py` | Telegram-felület |
 | `terminal_bot.py` | terminálos felület (próbához, hibakereséshez) |
 
@@ -234,8 +234,8 @@ nano .env
 | `TOOLS_ENABLED` | `true` (alap): a modell hívhat eszközöket; `false`: kikapcsolva (lásd 5.1) |
 | `TIMEZONE` | időzóna a dátumhoz és az időjáráshoz, alapból `Europe/Budapest` |
 | `LOCATION_NAME`, `LATITUDE`, `LONGITUDE` | az időjárás alapértelmezett helye (otthon); a koordinátát pl. a Google Térképen jobb kattintással lehet kimásolni |
-| `INFLUX_URL`, `INFLUX_ORG` | az InfluxDB címe és szervezete (10.2); üres `INFLUX_TOKEN` mellett a szenzoreszközök ki vannak kapcsolva |
-| `INFLUX_TOKEN` | **csak olvasási** jogú InfluxDB-token, az `influx_setup.py` írja ki (10.2) |
+| `INFLUX_URL`, `INFLUX_ORG` | az InfluxDB címe (a Pi-n `http://127.0.0.1:8086`) és szervezete (10.3); üres `INFLUX_TOKEN` mellett a szenzoreszközök ki vannak kapcsolva |
+| `INFLUX_TOKEN` | **csak olvasási** jogú InfluxDB-token, az `influx_setup.py` írja ki (10.3) |
 | `INFLUX_ADMIN_TOKEN` | a Pi-n hagyd üresen – csak az `influx_setup.py` egyszeri futtatásához kell, parancssorban megadva |
 
 A `.env` fájlt a `llm_chat.py` a saját mappájából tölti be, ezért mindegy, honnan indítod a programot. A fájl beállításai felülírják az azonos nevű, máshol (pl. systemd-ben) megadott környezeti változókat.
@@ -403,8 +403,8 @@ Gyakori műveletek:
 | Dátumot / időjárást kitalál ahelyett, hogy lekérdezné | a `/info`-ban nézd meg, volt-e eszközhívás; ellenőrizd, hogy `TOOLS_ENABLED` nem `false`; fogalmazz egyértelműbben; instruct modell kell (a gondolkodó és a régebbi kis modellek gyengébbek az eszközhívásban) |
 | „időjárás lekérdezése…” után hiba (`ConnectError`, `ReadTimeout`) | nincs internet a Pi-n, vagy az Open-Meteo nem elérhető: `curl -s "https://api.open-meteo.com/v1/forecast?latitude=47.5&longitude=19.04&current=temperature_2m"` |
 | A `/info` eszközei között nincs `get_latest` / `get_range` | üres az `INFLUX_TOKEN` a `.env`-ben, vagy hibás a registry: `.venv/bin/python registry_loader.py` megmondja, melyik fájl melyik sora |
-| Szenzor-lekérdezésnél `ConnectError` / `ReadTimeout` | a Pi nem éri el az InfluxDB-t: `curl -s http://<influx-gép>:8086/health`; fut-e a konténer (`docker compose ps` az InfluxDB-gépen), nem zárja-e tűzfal |
-| Szenzor-lekérdezésnél `401 Unauthorized` | rossz vagy törölt `INFLUX_TOKEN` – futtasd újra az `influx_setup.py`-t (10.2) |
+| Szenzor-lekérdezésnél `ConnectError` / `ReadTimeout` | nem fut az InfluxDB: `systemctl status influxdb`, `journalctl -u influxdb -n 30`; `curl -s http://127.0.0.1:8086/health`; az `INFLUX_URL` a `.env`-ben `http://127.0.0.1:8086` legyen |
+| Szenzor-lekérdezésnél `401 Unauthorized` | rossz vagy törölt `INFLUX_TOKEN` – futtasd újra az `influx_setup.py`-t (10.3) |
 | A Pi CPU-hőmérséklete „offline”, régi értékkel | a Telegraf nem ír: `systemctl status telegraf`, `journalctl -u telegraf -n 30`; `401` a naplóban → rossz `INFLUX_WRITE_TOKEN` az `/etc/default/telegraf`-ban |
 | A `telegraf --test` semmit nem ír ki | az érzékelő neve nem `cpu_thermal…`: `printf '[[inputs.temp]]
 ' > /tmp/t.conf && telegraf --config /tmp/t.conf --test` kilistázza a neveket; a helyeset írd a `telegraf.conf` `tagpass` sorába |
@@ -416,7 +416,7 @@ Gyakori műveletek:
 
 - A token és a felhasználói lista csak a `.env`-ben van, `chmod 600` joggal. Ha a token kiszivárogna: BotFather → `/revoke`, majd új token a `.env`-be.
 - Az Ollama API csak a Pi-n belülről érhető el (`127.0.0.1`). Ne állítsd `OLLAMA_HOST=0.0.0.0`-ra, mert akkor a hálózatról bárki használhatná.
-- Az InfluxDB tokenjei (10. pont) szűk jogúak: a bot csak olvasni, a Telegraf csak a nyers bucketbe írni tud. Az admin token nincs a Pi-n. Az InfluxDB és a Pi közti forgalom a helyi hálózaton titkosítatlan HTTP – ezért a 8086-os port ne legyen kívülről elérhető.
+- Az InfluxDB tokenjei (10. pont) szűk jogúak: a bot csak olvasni, a Telegraf csak a nyers bucketbe írni tud. Az admin token nincs a Pi-n. Az InfluxDB csak a `127.0.0.1` címen figyel, a hálózatról nem érhető el (a webes felület ssh-alagúton, 10.5).
 - A modell által adott szöveg (pl. szenzornév, időpont) sosem kerül közvetlenül az InfluxDB-lekérdezésbe: a lekérdezés minden része a registryből jön.
 - A Telegram-üzenetek a Telegram szerverein mennek át (a botokkal folytatott beszélgetés nem végponttól végpontig titkosított). A modell maga lokálisan fut, de a kérdések és válaszok szövege áthalad a Telegramon.
 
@@ -424,67 +424,72 @@ Gyakori műveletek:
 
 ## 10. Szenzoradatok: InfluxDB és Telegraf
 
-A bot a szenzoradatokat egy InfluxDB 2.x adatbázisból olvassa, amely **külön gépen** fut (nem a Pi-n – így a Pi memóriája és SD/NVMe-je az LLM-é marad). Az első szenzor maga a Pi: a CPU-hőmérsékletét a Pi-n futó **Telegraf** írja az adatbázisba 30 másodpercenként. A séma (bucketek, measurementek, tagek) a [TERV.md](TERV.md) 9.1 pontjában van.
+A bot a szenzoradatokat egy InfluxDB 2.x adatbázisból olvassa, amely **szintén a Pi-n** fut, és csak a Pi-n belülről érhető el (`127.0.0.1:8086`). Az első szenzor maga a Pi: a CPU-hőmérsékletét a **Telegraf** írja az adatbázisba 30 másodpercenként. A séma (bucketek, measurementek, tagek) a [TERV.md](TERV.md) 9.1 pontjában van.
 
 ```
-Pi: Telegraf ──írás (írási token)──▶ InfluxDB (külön gép) ◀──olvasás (olvasási token)── Pi: bot
+Telegraf ──írás (írási token)──▶ InfluxDB ◀──olvasás (olvasási token)── bot      (mind a Pi-n)
 ```
 
 Három token van, mindegyiknek csak a feladatához szükséges joga:
 
 | Token | Jog | Hol van |
 |---|---|---|
-| admin | minden | az InfluxDB-gép `deploy/influxdb/.env` fájljában; csak az előkészítő szkript egyszeri futtatásához kell |
-| `telegraf (csak írás, szenzorok)` | írás a `szenzorok` bucketbe | a Pi `/etc/default/telegraf` fájljában |
+| admin | minden | sehol a Pi-n – jelszókezelőben; csak az előkészítéshez (10.3) és karbantartáshoz kell |
+| `telegraf (csak írás, szenzorok)` | írás a `szenzorok` bucketbe | `/etc/default/telegraf` |
 | `local_llm bot (csak olvasás)` | olvasás a két bucketből | a bot `.env` fájljában (`INFLUX_TOKEN`) |
 
 Így ha a bot (vagy a modell) bármit rosszul csinálna, akkor sem tud adatot írni vagy törölni.
 
-### 10.1 InfluxDB a külön gépen
+**Erőforrás:** az InfluxDB ennyi adattal kb. 200–400 MB memóriát használ, a lemezen évente néhány száz MB-ot szenzoronként (a nyers adat 365 nap után törlődik). Az írások miatt NVMe SSD-n legyen (2. pont), ne SD-kártyán.
 
-Kell hozzá Docker (Linuxon: `curl -fsSL https://get.docker.com | sh`), és a gépnek a Pi-vel azonos helyi hálózaton kell lennie, lehetőleg fix IP-címmel (a routerben DHCP-foglalás).
+### 10.1 Telepítés: InfluxDB és Telegraf
 
-```bash
-git clone https://github.com/petermatyas/local_llm.git     # vagy csak a deploy/influxdb mappát másold át
-cd local_llm/deploy/influxdb
-cp .env.example .env
-chmod 600 .env
-openssl rand -hex 32          # ezt írd be INFLUX_ADMIN_TOKEN-nek
-nano .env                     # INFLUX_ADMIN_PASSWORD és INFLUX_ADMIN_TOKEN
-docker compose up -d
-docker compose logs -f        # „Listening ... 8086” után Ctrl+C
-```
-
-Az adat a `deploy/influxdb/data` mappába kerül (a git nem követi) – ezt érdemes a gép mentésébe felvenni. A webes felület: `http://<influx-gép>:8086` (felhasználó: `admin`, a jelszó a `.env`-ből).
-
-Ha a gépen tűzfal fut, a 8086-os portot csak a helyi hálózatnak nyisd meg (pl. `sudo ufw allow from 192.168.1.0/24 to any port 8086`). A routeren **ne** irányítsd át kifelé.
-
-### 10.2 Előkészítés: bucketek, óránkénti összesítés, tokenek
-
-A Pi-n, a bot mappájában. Előbb ellenőrizd, hogy a Pi eléri-e az adatbázist:
+Mindkettő az InfluxData csomagtárából jön. A tároló és az aláíró kulcs hozzáadása pontosan a hivatalos leírás szerint: <https://docs.influxdata.com/telegraf/v1/install/> (*Debian / Ubuntu* fül; ugyanez a tároló az InfluxDB-é is). Utána:
 
 ```bash
-curl -s http://<influx-gép>:8086/health      # → "status":"pass"
+sudo apt update
+sudo apt install -y influxdb2 telegraf
 ```
 
-A bot `.env` fájljába (`nano ~/local_llm/.env`):
+Az InfluxDB csak a Pi-n belülről legyen elérhető, és ne küldjön használati statisztikát az InfluxDatának:
 
-```
-INFLUX_URL=http://<influx-gép>:8086
-INFLUX_ORG=otthon
+```bash
+echo 'http-bind-address = "127.0.0.1:8086"' | sudo tee -a /etc/influxdb/config.toml
+echo 'reporting-disabled = true' | sudo tee -a /etc/influxdb/config.toml
+sudo systemctl enable influxdb
+sudo systemctl restart influxdb
+curl -s http://127.0.0.1:8086/health        # → "status": "pass"
 ```
 
-Az előkészítő szkript az admin tokennel fut, amit **nem** írunk a Pi `.env`-jébe – csak erre az egy parancsra adjuk meg. (A sor eleji szóköz miatt nem kerül a parancselőzmények közé.)
+Az adat a `/var/lib/influxdb` mappába kerül.
+
+### 10.2 Első beállítás: admin felhasználó, szervezet, bucket
+
+Egyszer kell, a még üres adatbázison. A jelszót a `read` kérdezi be, így nem kerül a parancselőzmények közé (ne legyen benne `"` és `\`); az admin tokent az `openssl` generálja:
+
+```bash
+read -rsp "InfluxDB admin jelszó (min. 8 karakter): " PW; echo
+ADMIN=$(openssl rand -hex 32)
+curl -s http://127.0.0.1:8086/api/v2/setup -H 'Content-Type: application/json' \
+  -d "{\"username\":\"admin\",\"password\":\"$PW\",\"org\":\"otthon\",\"bucket\":\"szenzorok\",\"retentionPeriodSeconds\":31536000,\"token\":\"$ADMIN\"}" \
+  | grep -q '"auth"' && echo "kész" || echo "HIBA – már be van állítva?"
+echo "admin token: $ADMIN"
+```
+
+A jelszót és az admin tokent **mentsd el jelszókezelőbe**: a Pi-n nem tároljuk őket. A terminált még ne zárd be, a következő lépés is az `$ADMIN` változót használja.
+
+### 10.3 Előkészítés: óránkénti összesítés és tokenek
 
 ```bash
 cd ~/local_llm
- INFLUX_ADMIN_TOKEN=<az admin token> .venv/bin/python influx_setup.py
+INFLUX_ADMIN_TOKEN=$ADMIN .venv/bin/python influx_setup.py
+unset PW ADMIN
 ```
 
 Kimenet:
 
 ```
-InfluxDB: http://192.168.1.20:8086, szervezet: otthon
+InfluxDB: http://127.0.0.1:8086, szervezet: otthon
   bucket megvan: szenzorok
   bucket létrehozva: szenzorok_1h
   task létrehozva: szenzorok_1h
@@ -498,39 +503,29 @@ A Telegraf beállításai közé (/etc/default/telegraf):
 INFLUX_WRITE_TOKEN=...
 ```
 
-Az `INFLUX_TOKEN=...` sort másold a bot `.env` fájljába, az `INFLUX_WRITE_TOKEN=...` sort jegyezd fel a következő lépéshez. A szkript többször is futtatható: ami már megvan, azt nem hozza létre újra.
+A bot `.env` fájljába (`nano ~/local_llm/.env`) ez kerüljön (az `INFLUX_ADMIN_TOKEN` maradjon üres):
+
+```
+INFLUX_URL=http://127.0.0.1:8086
+INFLUX_ORG=otthon
+INFLUX_TOKEN=<a kiírt olvasási token>
+```
+
+Az `INFLUX_WRITE_TOKEN=...` sort a következő lépéshez jegyezd fel. A szkript később is futtatható (pl. ha egy token elveszett): ami már megvan, azt nem hozza létre újra; az admin tokent ilyenkor a jelszókezelőből add meg (` INFLUX_ADMIN_TOKEN=... .venv/bin/python influx_setup.py` – a sor eleji szóköz miatt nem kerül az előzmények közé).
 
 Amit létrehoz:
-- `szenzorok` bucket – nyers adat, 365 napig;
-- `szenzorok_1h` bucket – óránkénti átlag / minimum / maximum, korlátlan ideig (a hosszabb időszakra vonatkozó kérdések innen olvasnak, hogy a Pi-nek ne kelljen milliós pontszámot feldolgoznia);
+- `szenzorok_1h` bucket – óránkénti átlag / minimum / maximum, korlátlan ideig (a hosszabb időszakra vonatkozó kérdések innen olvasnak, hogy ne kelljen milliós pontszámot feldolgozni);
 - `szenzorok_1h` task – óránként, 5 perccel az óra után számolja az előző órát;
 - a két token (lásd fent).
 
-### 10.3 Telegraf a Pi-n
-
-Telepítés az InfluxData csomagtárából – a tároló és az aláíró kulcs hozzáadása pontosan a hivatalos leírás szerint: <https://docs.influxdata.com/telegraf/v1/install/> (*Debian / Ubuntu* fül), utána:
-
-```bash
-sudo apt update
-sudo apt install -y telegraf
-```
+### 10.4 Telegraf
 
 A beállítás a repóban van ([deploy/telegraf/telegraf.conf](deploy/telegraf/telegraf.conf)); a csomag hosszú mintakonfigja helyére kerül:
 
 ```bash
 sudo mv /etc/telegraf/telegraf.conf /etc/telegraf/telegraf.conf.eredeti
 sudo cp ~/local_llm/deploy/telegraf/telegraf.conf /etc/telegraf/telegraf.conf
-sudo nano /etc/default/telegraf
-```
-
-Az `/etc/default/telegraf` tartalma (ebből veszi a Telegraf-szolgáltatás a címet és a tokent):
-
-```
-INFLUX_URL=http://<influx-gép>:8086
-INFLUX_WRITE_TOKEN=<az influx_setup.py által kiírt írási token>
-```
-
-```bash
+echo 'INFLUX_WRITE_TOKEN=<a kiírt írási token>' | sudo tee /etc/default/telegraf
 sudo chmod 600 /etc/default/telegraf
 telegraf --config /etc/telegraf/telegraf.conf --test 2>/dev/null
 ```
@@ -549,11 +544,11 @@ sudo systemctl restart telegraf
 journalctl -u telegraf -n 20          # ne legyen benne E! (hiba) sor
 ```
 
-A Telegraf a Pi indulásakor magától elindul. Ha az InfluxDB-gép éppen nem érhető el, a pontokat memóriában gyűjti (kb. 7 napnyit), és utólag beírja.
+A Telegraf és az InfluxDB a Pi indulásakor magától elindul. Ha az InfluxDB épp nem fut (pl. frissítés közben), a Telegraf a pontokat memóriában gyűjti (kb. 7 napnyit), és utólag beírja.
 
-### 10.4 Ellenőrzés és a bot újraindítása
+### 10.5 Ellenőrzés és a bot újraindítása
 
-A registry ellenőrzése, majd egy lekérdezés a bot saját eszközével, LLM nélkül:
+A registry ellenőrzése, majd egy lekérdezés a bot saját eszközével, LLM nélkül (fél perccel a Telegraf indítása után):
 
 ```bash
 cd ~/local_llm
@@ -573,6 +568,14 @@ sudo systemctl restart llm-bot
 ```
 
 A `/info` parancs „eszközök” sorában megjelenik a `get_latest` és a `get_range`, és már kérdezhetsz: „Milyen meleg most a Pi?”, „Mennyi volt tegnap a Pi legmagasabb hőmérséklete, és mikor?”, „Hogyan alakult a Pi hőmérséklete az elmúlt héten?”.
+
+**Webes felület** (adatböngésző, grafikonok): mivel csak a Pi-n belülről érhető el, a saját gépedről ssh-alagúttal nyisd meg:
+
+```powershell
+ssh -L 18086:127.0.0.1:8086 <felhasznalo>@raspberrypi.local
+```
+
+Amíg ez a kapcsolat él, a böngészőben: `http://localhost:18086` (felhasználó: `admin`, a jelszó a jelszókezelőből).
 
 Új szenzor hozzáadásakor a `registry/sensors.yaml`-t kell bővíteni (a bot magától újratölti, nem kell újraindítani), az adatot pedig a Telegraf írja be a 9.1 pont szerinti measurementtel és tagekkel.
 

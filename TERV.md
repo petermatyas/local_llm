@@ -6,7 +6,7 @@
 
 | Kérdés | Döntés | Következmény a tervben |
 |---|---|---|
-| InfluxDB | **2.x (Flux), külön gépen** | a Pi-n csak az LLM-szolgáltatás fut; Flux-sablonok; csak olvasó token |
+| InfluxDB | **2.x (Flux), a Pi-n** | csak `127.0.0.1`-en érhető el; Flux-sablonok; a bot csak olvasó, a Telegraf csak író tokent kap |
 | Home Assistant | **nincs és nem is lesz** | nincs HA-adapter; szenzorok MQTT → Telegraf → InfluxDB, vezérlés közvetlenül MQTT-n / eszköz-API-n |
 | Gépi kliensek | **saját scriptek (Python) + ESP32** | REST API **és** MQTT is elsődleges; ESP32-nek kompakt JSON válasz |
 | Nyelv | **magyar, de lehet tökéletlen** | a tool-hívás pontossága az elsődleges → Qwen3 4B; a Gemma csak összehasonlításra |
@@ -49,9 +49,10 @@
 | Embedding modell (opcionális) | 0,1–0,3 GB |
 | Orchestrátor (Python) + matplotlib | 0,2–0,4 GB |
 | MQTT broker (Mosquitto, ha a Pi-n fut) | ~0,02 GB |
-| Tartalék | ~2–3 GB |
+| InfluxDB 2.x + Telegraf | 0,2–0,4 GB |
+| Tartalék | ~1,5–2,5 GB |
 
-Az InfluxDB **másik gépen** fut, a Pi csak lekérdez – így marad tartalék akár egy 7–8B modell kipróbálására is.
+Az InfluxDB is a Pi-n fut. A hosszú időszakos lekérdezések az óránkénti bucketből olvasnak (9.1), így a lekérdezés a Pi-t sem terheli meg; egy 7–8B modellhez viszont már kevés lehet a tartalék.
 
 ---
 
@@ -111,7 +112,7 @@ Várható sebesség Pi 5-ön (CPU, Q4): 1–2B modell ~8–15 token/s, 3–4B mo
               ┌───────────────┬───────┴──────┬──────────────────┬──────────────┐
               ▼               ▼              ▼                  ▼              ▼
           InfluxDB 2.x    MQTT broker    Eszköz HTTP API-k   Külső API-k   SQLite
-          (külön gép)     (olvas+vezérel) (Shelly, Tasmota)  (Open-Meteo)  (állapot, napló)
+          (a Pi-n)        (olvas+vezérel) (Shelly, Tasmota)  (Open-Meteo)  (állapot, napló)
 ```
 
 **Technológiák:**

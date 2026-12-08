@@ -181,6 +181,3 @@ cython_debug/
 .cursorindexingignore
 # sebességteszt eredményei
 benchmark_results/
-# az éles InfluxDB adatai (deploy/influxdb)
-deploy/influxdb/data/
-deploy/influxdb/config/
