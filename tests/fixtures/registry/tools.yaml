@@ -1,0 +1,21 @@
+# TESZT-REGISTRY: eszközök engedélyezése, felhasználók, gépi kliensek (TERV.md 6.6)
+tools:
+  get_range: { enabled: true, channels: [human, machine], max_range: 400d }
+  export_data: { enabled: true, channels: [human, machine], max_rows: 50000 }
+  correlate: { enabled: true, channels: [human] }
+
+users:
+  telegram:
+    - { id: 111, name: Admin, role: admin }
+    - { id: 222, name: Családtag, role: user }
+
+api_clients:
+  python_scriptek:
+    transport: rest
+    key_env: API_KEY_SCRIPTS
+    allow_tools: [get_latest, get_range, export_data, plot]
+  esp32_eloszoba:
+    transport: mqtt
+    mqtt_user: esp32_eloszoba
+    allow_tools: [get_latest, device_control]
+    format: compact

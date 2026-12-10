@@ -654,6 +654,13 @@ A 2. fázis után már használható rendszer van (lekérdezés + biztonságos v
 
 **Módosított sorrend:** a 0. fázis után először egy egyszerű, eszközök nélküli LLM–Telegram beszélgető bot készül el ([TELEPITES.md](TELEPITES.md)), a szenzor-lekérdezés (1. fázis) csak ezután következik.
 
+**Állapot (2026-12-10):** mind a hét fázis kódja elkészült és tesztelve van (egységtesztek, valamint a fejlesztői gépen teszt-InfluxDB-vel, Mosquittóval és Telegraffal végpontig). A telepítés lépései: [TELEPITES.md](TELEPITES.md) 10–17. pont. Eltérések a tervtől:
+- a Docker helyett az InfluxDB, a Telegraf és a Mosquitto Debian-csomagból fut a Pi-n (kevesebb memória, egyszerűbb frissítés);
+- a Shelly / Tasmota eszközök közvetlenül HTTP-n vagy MQTT-n vezérelhetők az `actuators.yaml`-ből, külön adapter nélkül;
+- a RAG egyszerű BM25-kereső a `registry/docs/*.md` fájlokon (`search_docs`), vektoradatbázis nélkül;
+- időzített / feltételes vezérlési szabályok nincsenek (csak a `max_duration` szerinti automatikus visszaállítás) – szándékosan: a vezérlés emberi jóváhagyáshoz kötött;
+- az első eval-mérés (TELEPITES 17.): qwen3:4b-instruct 88%, ministral-3:3b 77% teljesen helyes eszközhívás.
+
 ---
 
 ## 13. Döntések

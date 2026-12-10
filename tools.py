@@ -14,7 +14,8 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -53,6 +54,62 @@ _http = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
 _weather_cache: dict[tuple[float, float], tuple[float, dict]] = {}
 
 
+# --- hívási környezet ---------------------------------------------------------
+@dataclass
+class Attachment:
+    """Az eszköz által előállított, a felhasználónak küldendő melléklet."""
+    kind: str                     # photo | document | confirmation
+    filename: str = ""
+    data: bytes = b""
+    caption: str = ""
+    meta: dict = field(default_factory=dict)
+
+
+@dataclass
+class CallContext:
+    """Ki kérdez, melyik csatornán – az eszközök ebből döntik el a jogosultságot.
+
+    A felületek (Telegram, REST, MQTT) a kérdés előtt beállítják (`use_context`);
+    az eszközök a `context()`-tel olvassák, és ide teszik a mellékleteket.
+    """
+    channel: str = "human"        # human | machine
+    user_id: int | None = None
+    user_name: str = ""
+    role: str = "admin"           # admin | user (emberi csatornán)
+    client_id: str | None = None  # gépi kliens neve (tools.yaml api_clients)
+    chat_id: int | None = None
+    question: str = ""
+    sensor_keys: list[str] | None = None   # előszűrt szenzorok (None = mind)
+    attachments: list[Attachment] = field(default_factory=list)
+    results: list[dict] = field(default_factory=list)   # az eszközök eredményei (gépi válaszhoz)
+
+    @property
+    def who(self) -> str:
+        if self.channel == "machine":
+            return f"kliens:{self.client_id}"
+        return f"{self.user_name or 'felhasználó'} ({self.user_id})"
+
+
+_ctx: ContextVar[CallContext | None] = ContextVar("tool_context", default=None)
+
+
+def context() -> CallContext:
+    c = _ctx.get()
+    if c is None:
+        c = CallContext()
+        _ctx.set(c)
+    return c
+
+
+def use_context(ctx: CallContext) -> None:
+    """Az aktuális (asyncio-)feladat hívási környezetének beállítása."""
+    _ctx.set(ctx)
+
+
+def attach(kind: str, filename: str = "", data: bytes = b"", caption: str = "", **meta) -> None:
+    context().attachments.append(Attachment(kind, filename, data, caption, meta))
+
+
 # --- eszköz-nyilvántartás -----------------------------------------------------
 @dataclass
 class Tool:
@@ -80,6 +137,24 @@ def tool(name: str, description: str | Callable[[], str], parameters: dict, labe
     return register
 
 
+def policy_error(name: str, ctx: CallContext | None = None) -> str | None:
+    """A tools.yaml szerint hívható-e az eszköz ebben a környezetben (None = igen)."""
+    ctx = ctx or context()
+    reg = sensor_tools.registry()
+    if reg is None:
+        return None
+    pol = reg.tools.get(name)
+    if pol is not None and not pol.enabled:
+        return f"a(z) {name} eszköz ki van kapcsolva (tools.yaml)"
+    if pol is not None and ctx.channel not in pol.channels:
+        return f"a(z) {name} eszköz ezen a csatornán ({ctx.channel}) nem engedélyezett"
+    if ctx.channel == "machine":
+        client = reg.api_clients.get(ctx.client_id or "")
+        if client is None or name not in client.allow_tools:
+            return f"a(z) {ctx.client_id} kliens nem hívhatja a(z) {name} eszközt"
+    return None
+
+
 def schemas() -> list[dict]:
     """Az elérhető eszközök leírása az Ollama /api/chat `tools` mezőjéhez."""
     return [
@@ -92,13 +167,13 @@ def schemas() -> list[dict]:
             },
         }
         for t in TOOLS.values()
-        if t.is_available()
+        if t.is_available() and policy_error(t.name) is None
     ]
 
 
 def names() -> list[str]:
-    """Az éppen elérhető eszközök neve."""
-    return [t.name for t in TOOLS.values() if t.is_available()]
+    """Az éppen elérhető (és ebben a környezetben engedélyezett) eszközök neve."""
+    return [t.name for t in TOOLS.values() if t.is_available() and policy_error(t.name) is None]
 
 
 def label(name: str) -> str:
@@ -112,6 +187,9 @@ async def call(name: str, args: Any) -> str:
     if t is None or not t.is_available():
         return json.dumps({"error": f"ismeretlen vagy nem elérhető eszköz: {name}"},
                           ensure_ascii=False)
+    denied = policy_error(name)
+    if denied:
+        return json.dumps({"error": denied}, ensure_ascii=False)
     if isinstance(args, str):
         try:
             args = json.loads(args) if args.strip() else {}
@@ -129,12 +207,16 @@ async def call(name: str, args: Any) -> str:
         log.warning("eszköz hiba: %s(%s): %s: %s", name, args, type(e).__name__, e)
         result = {"error": f"{type(e).__name__}: {e}"}
     log.info("eszköz: %s(%s) %.1f s", name, args, time.monotonic() - start)
-    return json.dumps(result, ensure_ascii=False)
+    if isinstance(result, dict):
+        context().results.append({"tool": name, "args": args, "result": result})
+    return json.dumps(result, ensure_ascii=False, default=str)
 
 
 async def aclose() -> None:
     await _http.aclose()
     await sensor_tools.aclose()
+    import control
+    await control.aclose()
 
 
 # --- segédfüggvények ----------------------------------------------------------
@@ -317,6 +399,7 @@ async def get_weather(days_ahead: int = 0, location: str | None = None) -> dict:
     return result
 
 
-# A szenzor-eszközök (get_latest, get_range) külön modulban vannak; az import
-# regisztrálja őket. A fájl végén, mert a sensor_tools a fenti `tool`-t használja.
+# A többi eszköz külön modulokban van; az import regisztrálja őket. A fájl végén,
+# mert ezek a fenti `tool`-t használják. A sensor_tools a saját végén tölti be a
+# további eszközmodulokat (analytics, docs, control), mert azok az ő függvényeit használják.
 import sensor_tools  # noqa: E402

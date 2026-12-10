@@ -1,0 +1,28 @@
+# Eszközök engedélyezése, felhasználók és gépi kliensek (TERV.md 6.6).
+# Minden szakasz elhagyható; ami nincs itt, az az alapértelmezés szerint működik.
+
+# Eszközönkénti korlátok. channels: human (Telegram) / machine (REST, MQTT).
+tools:
+  get_range: { channels: [human, machine], max_range: 400d }
+  plot: { channels: [human, machine], max_range: 400d }
+  export_data: { channels: [human, machine], max_rows: 100000 }
+  # correlate: { enabled: false }
+
+# Telegram-felhasználók és szerepek. Ha üres, az ALLOWED_USER_IDS (.env) mindenkije admin.
+# admin: /stop_all, /reload, minden eszköz vezérlése; user: csak amit az actuator roles megenged.
+users:
+  telegram: []
+  #  - { id: 123456789, name: Én, role: admin }
+  #  - { id: 987654321, name: Családtag, role: user }
+
+# Gépi kliensek (TELEPITES.md 14–15.). A kulcs / jelszó a .env-be kerül, ide csak a neve.
+api_clients: {}
+#  python_scriptek:
+#    transport: rest
+#    key_env: API_KEY_SCRIPTS            # .env: API_KEY_SCRIPTS=<hosszú véletlen kulcs>
+#    allow_tools: [get_latest, get_range, export_data, plot]
+#  esp32_eloszoba:
+#    transport: mqtt
+#    mqtt_user: esp32_eloszoba           # a Mosquitto-felhasználó neve = a kliens neve
+#    allow_tools: [get_latest]
+#    format: compact                     # rövid JSON (≤ 1 KB) mikrovezérlőknek

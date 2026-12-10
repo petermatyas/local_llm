@@ -166,6 +166,33 @@ class InfluxReader:
                 f"s_mean |> count() |> yield(name: \"count\")")
         return flux, hourly
 
+    def points_flux(self, sensor: Sensor, start: datetime, stop: datetime,
+                    every: timedelta | None, limit: int) -> str:
+        hourly = every is not None and self.use_hourly(start, stop, every)
+        bucket = self.source.bucket_hourly if hourly else self.source.bucket
+        agg_filter = '\n  |> filter(fn: (r) => r.agg == "mean")' if hourly else ""
+        window = ""
+        if every is not None:
+            window = (f"\n  |> aggregateWindow(every: {flux_duration(every)}, fn: mean,"
+                      f" createEmpty: false, timeSrc: \"_start\","
+                      f" location: timezone.location(name: {flux_str(self.source.timezone)}))")
+        return (f'import "timezone"\n'
+                f"from(bucket: {flux_str(bucket)})\n"
+                f"  |> range(start: {flux_time(start)}, stop: {flux_time(stop)})\n"
+                f"  |> filter(fn: (r) => {sensor_filter(sensor)})"
+                f"{agg_filter}{valid_filter(sensor)}{window}\n"
+                f"  |> keep(columns: [\"_time\", \"_value\"])\n"
+                f"  |> limit(n: {int(limit)})")
+
+    async def points(self, sensor: Sensor, start: datetime, stop: datetime,
+                     every: timedelta | None = None, limit: int = 100_000) -> list[Point]:
+        """Nyers pontok (every=None), vagy `every` lépésű átlagok; legfeljebb `limit` darab."""
+        rows = await self.query(self.points_flux(sensor, start, stop, every, limit))
+        pts = [Point(parse_time(r["_time"]), float(r["_value"]))
+               for r in rows if r.get("_value", "") != ""]
+        pts.sort(key=lambda p: p.time)
+        return pts
+
     async def range(self, sensor: Sensor, start: datetime, stop: datetime,
                     every: timedelta, fn: str = "mean") -> RangeResult:
         flux, hourly = self.range_flux(sensor, start, stop, every, fn)

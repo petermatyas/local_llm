@@ -1,0 +1,64 @@
+# TESZT-REGISTRY: vezérelhető eszközök (TERV.md 6.5)
+actuators:
+  bojler:
+    name: Villanybojler
+    aliases: [vízmelegítő]
+    location: haz
+    device: { model: Shelly Pro 1PM, protocol: wifi, url: "http://192.168.1.40" }
+    state_sensor: haz.teljesitmeny
+    actions:
+      on:
+        name: bekapcsolás
+        aliases: [be, bekapcsol]
+        method: http
+        request: { verb: GET, path: "/rpc/Switch.Set?id=0&on=true" }
+        expect: { above: 500 }
+      off:
+        name: kikapcsolás
+        aliases: [ki, kikapcsol]
+        method: http
+        request: { verb: GET, path: "/rpc/Switch.Set?id=0&on=false" }
+        expect: { below: 300 }
+    confirm: always
+    channels: [human]
+    rate_limit: 6/h
+
+  nappali_futes_cel:
+    name: Nappali fűtés célhőmérséklet
+    aliases: [nappali termosztát, termosztát]
+    location: nappali
+    device: { protocol: zigbee, gateway: zigbee2mqtt }
+    actions:
+      set_temperature:
+        name: célhőmérséklet beállítása
+        method: mqtt
+        topic: zigbee2mqtt/nappali/nappali_termosztat/set
+        payload: '{"current_heating_setpoint": {value}}'
+        params: { value: { type: number, min: 16, max: 24, step: 0.5, unit: "°C" } }
+    confirm: always
+    channels: [human, machine]
+    machine_clients: [esp32_eloszoba]
+    rate_limit: 6/h
+
+  kerti_locsolo:
+    name: Kerti locsoló szelep
+    aliases: [locsoló, locsolás]
+    location: kint
+    actions:
+      open:
+        name: nyitás
+        aliases: [nyit, bekapcsol, be]
+        method: mqtt
+        topic: kert/szelep/set
+        payload: "ON"
+        max_duration: 30m
+        revert: close
+      close:
+        name: zárás
+        aliases: [zár, kikapcsol, ki]
+        method: mqtt
+        topic: kert/szelep/set
+        payload: "OFF"
+    confirm: always
+    channels: [human]
+    quiet_hours: "22:00-06:00"

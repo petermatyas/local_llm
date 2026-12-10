@@ -1,0 +1,67 @@
+# Vezérelhető eszközök (TERV.md 6.5). A modell csak az itt felsoroltakat kapcsolhatja,
+# csak a megadott műveletekkel és paramétertartományon belül; minden kérés naplózva
+# (data/local_llm.db, audit tábla). Üresen hagyva nincs vezérlés.
+#
+# Mezők:
+#   name, aliases         megjelenített név és más nevek, amikkel a felhasználó hivatkozhat rá
+#   location              a locations.yaml egyik kulcsa
+#   device                eszközadatok; HTTP-s műveletnél kötelező a url
+#   mqtt_source           MQTT-s műveletnél a sources.yaml mqtt forrása (ha egy van, elhagyható)
+#   state_sensor          ezzel a szenzorral ellenőrizzük végrehajtás után (verify_delay múlva)
+#   actions               műveletek:
+#     method: http        request: { verb: GET|POST, path: "...", body: "..." }
+#     method: mqtt        topic + payload; a payloadban {param} helyettesítődik
+#     params              { value: { type: number|integer, min, max, step, unit } } – tartományon
+#                         kívüli vagy lépésközre nem illeszkedő értéket elutasít, nem kerekít
+#     max_duration+revert ennyi idő után automatikusan lefut a revert művelet (pl. locsoló zárás)
+#     expect              { above: N } / { below: N } – a state_sensor várt értéke utána
+#   confirm               always (Telegram-gombos megerősítés, 60 s) | never
+#   channels              [human] vagy [human, machine]; gépi kliens csak a machine_clients-ből
+#   roles                 kik kérhetik: [admin] / [admin, user] (tools.yaml users)
+#   rate_limit            pl. 6/h – végrehajtások száma időablakonként
+#   quiet_hours           pl. "22:00-06:00" – ekkor nem kapcsolható
+#
+# Példák (töröld a # jeleket és igazítsd a saját eszközeidhez):
+#
+# actuators:
+#   bojler:
+#     name: Villanybojler
+#     aliases: [vízmelegítő]
+#     location: haz
+#     device: { model: Shelly Pro 1PM, protocol: wifi, url: "http://192.168.1.40" }
+#     state_sensor: haz.teljesitmeny
+#     actions:
+#       on:
+#         name: bekapcsolás
+#         aliases: [be, bekapcsol]
+#         method: http
+#         request: { verb: GET, path: "/rpc/Switch.Set?id=0&on=true" }
+#         expect: { above: 500 }
+#       off:
+#         name: kikapcsolás
+#         aliases: [ki, kikapcsol]
+#         method: http
+#         request: { verb: GET, path: "/rpc/Switch.Set?id=0&on=false" }
+#         expect: { below: 300 }
+#     confirm: always
+#     channels: [human]
+#     roles: [admin]
+#     rate_limit: 6/h
+#
+#   nappali_futes_cel:
+#     name: Nappali fűtés célhőmérséklet
+#     aliases: [nappali termosztát]
+#     location: nappali
+#     device: { protocol: zigbee, gateway: zigbee2mqtt }
+#     actions:
+#       set_temperature:
+#         name: célhőmérséklet beállítása
+#         method: mqtt
+#         topic: zigbee2mqtt/nappali/nappali_termosztat/set
+#         payload: '{"current_heating_setpoint": {value}}'
+#         params: { value: { type: number, min: 16, max: 24, step: 0.5, unit: "°C" } }
+#     confirm: always
+#     channels: [human]
+#     rate_limit: 6/h
+
+actuators: {}

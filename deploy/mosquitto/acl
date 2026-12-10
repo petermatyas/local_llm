@@ -1,0 +1,30 @@
+# Mosquitto ACL (TERV.md 10. pont). Helye: /etc/mosquitto/acl
+# Minden felhasználó CSAK az itt felsorolt topicokat éri el. Módosítás után:
+#   sudo systemctl reload mosquitto
+
+# Zigbee2MQTT: a saját topicjai (állapotok küldése, /set parancsok fogadása)
+user zigbee2mqtt
+topic readwrite zigbee2mqtt/#
+
+# saját ESP32 / ESPHome szenzorok: csak mérést küldhetnek (otthon/<room>/<sensor_id>)
+user esp_szenzor
+topic write otthon/#
+
+# Telegraf: csak olvassa a méréseket, és beírja az InfluxDB-be
+user telegraf
+topic read zigbee2mqtt/+/+
+topic read otthon/+/+
+
+# a bot (local_llm): vezérlés és gépi csatorna
+#   - írhat a registry/actuators.yaml-ben szereplő vezérlő topicokra – minden új MQTT-s
+#     vezérelhető eszköz topicját ide is fel kell venni
+#   - olvassa a gépi kérdéseket, írja a válaszokat
+user local_llm
+topic write zigbee2mqtt/+/+/set
+topic read llm/req/+
+topic write llm/resp/+
+
+# gépi kliensek (ESP32 a gépi csatornán): mindenki CSAK a saját kérés/válasz topicját éri el.
+# A felhasználónév = a tools.yaml api_clients kulcsa (pl. esp32_eloszoba).
+pattern write llm/req/%u
+pattern read llm/resp/%u

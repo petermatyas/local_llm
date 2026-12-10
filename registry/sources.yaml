@@ -17,3 +17,12 @@ sources:
     read_only: true
     retention: 365d
     timezone: Europe/Budapest
+
+  # MQTT (Mosquitto a Pi-n, TELEPITES.md 11.) – vezérléshez és a gépi MQTT-csatornához kell.
+  # A Mosquitto telepítése után töröld a # jeleket; a jelszó a .env-be kerül (MQTT_PASSWORD).
+  # mqtt_haz:
+  #   type: mqtt
+  #   description: "Mosquitto a Pi-n – vezérlés és gépi csatorna"
+  #   url: "${MQTT_URL:-mqtt://127.0.0.1:1883}"
+  #   username_env: MQTT_USER
+  #   password_env: MQTT_PASSWORD

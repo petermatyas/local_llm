@@ -181,3 +181,5 @@ cython_debug/
 .cursorindexingignore
 # sebességteszt eredményei
 benchmark_results/
+# SQLite-adatbázis (napló, időzítők, riasztások)
+data/

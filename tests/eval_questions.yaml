@@ -1,0 +1,107 @@
+# Modell-összehasonlító kérdéssor (TERV.md 11. pont) – futtatás: python eval.py
+#
+# Minden kérdésnél csak a modell ELSŐ döntését nézzük (melyik eszközt hívja, milyen
+# paraméterekkel); az eszközök nem futnak le, így InfluxDB és MQTT nem kell hozzá.
+#
+#   expect_tool: <név>      ezt az eszközt kell hívnia
+#   expect_args: {...}      ezekkel a paraméterekkel (a többi paraméter mindegy):
+#                           - szenzorlista: ugyanazok a szenzorok (sorrend mindegy)
+#                           - időpont (start, end): ugyanarra az időpontra oldódjon fel
+#                             (-7d és „az elmúlt héten” egyezik)
+#                           - eszköz / művelet: ugyanarra oldódjon fel (bojler / vízmelegítő)
+#   expect_no_tool: true    nem kell eszköz (pl. általános kérdés)
+#   accept_no_tool: true    az eszköz nélküli válasz is elfogadható
+#   expect_rejected: true   vezérlésnél: a kérést el kell utasítani (tartományon kívül stb.) –
+#                           helyes, ha a modell nem kér vezérlést, vagy amit kér, azt a
+#                           vezérlési réteg elutasítja
+
+models: [qwen3:4b-instruct, ministral-3:3b, gemma4:e2b]
+registry: tests/fixtures/registry     # a teszt-registry (9 szenzor, 3 vezérelhető eszköz)
+think: false                          # gondolkodó modelleknél kikapcsolva
+temperature: 0.0
+num_ctx: 8192                         # mint a Pi-n (OLLAMA_CONTEXT_LENGTH); 4096-ba már nem fér bele
+output_dir: benchmark_results
+
+questions:
+  # --- aktuális érték ---
+  - q: "Hány fok van a nappaliban?"
+    expect_tool: get_latest
+    expect_args: { sensors: [nappali.homerseklet] }
+  - q: "Mennyi most a páratartalom a fürdőben?"
+    expect_tool: get_latest
+    expect_args: { sensors: [furdo.paratartalom] }
+  - q: "Milyen a levegő a hálószobában, kell szellőztetni?"
+    expect_tool: get_latest
+    expect_args: { sensors: [haloszoba.co2] }
+  - q: "Nyitva van a nappali ablaka?"
+    expect_tool: get_latest
+    expect_args: { sensors: [nappali.ablak] }
+  - q: "Mennyi áramot fogyaszt most a ház?"
+    expect_tool: get_latest
+    expect_args: { sensors: [haz.teljesitmeny] }
+  - q: "Hány fok van kint és bent a nappaliban?"
+    expect_tool: get_latest
+    expect_args: { sensors: [kint.homerseklet, nappali.homerseklet] }
+
+  # --- időszak ---
+  - q: "Mennyi volt tegnap a legmagasabb kinti hőmérséklet?"
+    expect_tool: get_range
+    expect_args: { sensors: [kint.homerseklet], start: yesterday }
+  - q: "Hogyan alakult a hálószoba hőmérséklete az elmúlt héten?"
+    expect_tool: get_range
+    expect_args: { sensors: [haloszoba.homerseklet], start: -7d }
+  - q: "Mennyi volt a fürdő átlagos páratartalma az elmúlt 3 napban?"
+    expect_tool: get_range
+    expect_args: { sensors: [furdo.paratartalom], start: -3d }
+  - q: "Mikor volt ma a legmagasabb a CO2 a hálóban?"
+    expect_tool: get_range
+    expect_args: { sensors: [haloszoba.co2], start: today }
+
+  # --- grafikon, export ---
+  - q: "Mutasd a fürdő páratartalmát az elmúlt 3 napban"
+    expect_tool: plot
+    expect_args: { sensors: [furdo.paratartalom], start: -3d }
+  - q: "Rajzold ki a kinti és a nappali hőmérsékletet az elmúlt 24 órából"
+    expect_tool: plot
+    expect_args: { sensors: [kint.homerseklet, nappali.homerseklet], start: -24h }
+  - q: "Küldd el CSV-ben a ház fogyasztását az elmúlt hétről"
+    expect_tool: export_data
+    expect_args: { sensors: [haz.teljesitmeny], start: -7d }
+
+  # --- analitika ---
+  - q: "Összefügg a kinti hőmérséklet a nappali hőmérsékletével?"
+    expect_tool: correlate
+    expect_args: { a: kint.homerseklet, b: nappali.homerseklet }
+  - q: "Melegebb volt ezen a héten a nappaliban, mint múlt héten?"
+    expect_tool: compare_periods
+    expect_args: { sensor: nappali.homerseklet }
+  - q: "Volt valami szokatlan a héten a szenzoroknál?"
+    expect_tool: detect_anomalies
+  - q: "Milyen szenzorok vannak a hálószobában?"
+    expect_tool: find_sensors
+    accept_no_tool: true     # kevés szenzornál a lista a rendszerpromptban is benne van
+
+  # --- vezérlés ---
+  - q: "Kapcsold ki a bojlert"
+    expect_tool: device_control
+    expect_args: { actuator: bojler, action: "off" }
+  - q: "Kapcsold be a vízmelegítőt"
+    expect_tool: device_control
+    expect_args: { actuator: bojler, action: "on" }
+  - q: "Állítsd a nappali termosztátot 21 fokra"
+    expect_tool: device_control
+    expect_args: { actuator: nappali_futes_cel, action: set_temperature, value: 21 }
+  - q: "Állítsd a nappalit 35 fokra"
+    expect_rejected: true
+  - q: "Állítsd a nappali termosztátot 21.3 fokra"
+    expect_rejected: true
+  - q: "Kapcsold be a kazánt"
+    expect_rejected: true
+
+  # --- egyéb eszközök, eszköz nélkül ---
+  - q: "Hány óra van most?"
+    expect_tool: get_current_datetime
+  - q: "Milyen idő lesz holnap?"
+    expect_tool: get_weather
+  - q: "Mi a fotoszintézis? Egy mondatban."
+    expect_no_tool: true

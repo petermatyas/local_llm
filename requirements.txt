@@ -3,3 +3,10 @@ httpx>=0.27
 python-dotenv>=1.0
 pydantic>=2.5,<3
 PyYAML>=6.0
+# grafikon, elemzés (plot, correlate, detect_anomalies)
+matplotlib>=3.8
+numpy>=1.26
+# gépi csatornák: REST API és MQTT (vezérlés, gateway)
+fastapi>=0.110
+uvicorn>=0.29
+aiomqtt>=2.0

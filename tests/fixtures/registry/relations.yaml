@@ -1,0 +1,18 @@
+# TESZT-REGISTRY: ismert összefüggések (TERV.md 6.4)
+relations:
+  - id: kinti_hatas
+    description: "Fűtési szezonon kívül a belső hőmérséklet követi a külsőt, kb. 3 órás késéssel."
+    cause: kint.homerseklet
+    effect: [nappali.homerseklet, haloszoba.homerseklet]
+    expected: positive
+    lag: 3h
+
+  - id: szellozes
+    description: "Ablaknyitáskor a nappali páratartalma és hőmérséklete néhány perc alatt csökken."
+    cause: nappali.ablak
+    effect: nappali.paratartalom
+    expected: negative
+    lag: 10m
+
+groups:
+  belso_homersekletek: [nappali.homerseklet, haloszoba.homerseklet]

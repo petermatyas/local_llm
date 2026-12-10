@@ -1,4 +1,5 @@
-"""Szenzor-eszközök az LLM-nek: get_latest és get_range (TERV.md 7. pont).
+"""Szenzor-eszközök az LLM-nek (TERV.md 7. pont): get_latest, get_range,
+find_sensors, plot, export_data – és a szenzor-előszűrés a promptépítéshez.
 
 A szenzorok listája és leírása a registryből jön (registry/*.yaml), az adat az
 InfluxDB-ből. Az eszközök csak akkor jelennek meg a modellnek, ha a registry
@@ -10,6 +11,9 @@ idősor), hogy egy kis modell is jól kezelje; az időpontok helyi időben vanna
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
+import json
 import logging
 import re
 from datetime import datetime, timedelta
@@ -17,15 +21,19 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
+import plot as plotting
 import registry_loader
 from influx_reader import InfluxError, InfluxReader, Point
 from registry_loader import InfluxSource, RegistryData, Sensor
-from tools import tool
+from tools import attach, context, tool
 
 log = logging.getLogger("bot")
 
 MAX_SPAN = timedelta(days=400)
-MAX_POINTS = 36
+MAX_POINTS = 36          # ennyi pontos idősort kap a modell
+PLOT_POINTS = 300        # ennyi pontból rajzolunk grafikont
+PREFILTER_LIMIT = 15     # ennél több szenzornál csak a kérdéshez illők kerülnek a promptba
+DEFAULT_MAX_ROWS = 100_000
 NICE_STEPS = [timedelta(minutes=m) for m in (1, 2, 5, 10, 15, 30)] + \
              [timedelta(hours=h) for h in (1, 2, 3, 6, 12)] + \
              [timedelta(days=d) for d in (1, 2, 7, 14, 30)]
@@ -50,6 +58,20 @@ def registry() -> RegistryData | None:
     return _registry.data
 
 
+def reload_registry() -> str | None:
+    """Kézi újratöltés (/reload). Visszaadja a hibát, vagy None-t."""
+    global _registry_failed
+    if _registry is None:
+        _registry_failed = False
+        return None if registry() is not None else "a registry nem tölthető be (lásd a naplót)"
+    return _registry.reload()
+
+
+def registry_error() -> str | None:
+    """Az utolsó újratöltés hibája (ha a régi állapot maradt érvényben)."""
+    return _registry.last_error if _registry is not None else None
+
+
 def _influx_source(reg: RegistryData, sensor: Sensor) -> InfluxSource:
     src = reg.sources[sensor.source]
     assert isinstance(src, InfluxSource)  # a registry ellenőrzi
@@ -62,14 +84,120 @@ def available() -> bool:
         isinstance(s, InfluxSource) and s.token for s in reg.sources.values()))
 
 
+def accessible(reg: RegistryData) -> dict[str, Sensor]:
+    """Az aktuális csatornán elérhető szenzorok (sensors.yaml `access`)."""
+    ch = context().channel
+    return {k: s for k, s in reg.sensors.items() if ch in s.access}
+
+
 def sensor_list_text(limit: int = 30) -> str:
+    """A modellnek adott szenzorlista: az előszűrt szenzorok, ha volt előszűrés."""
     reg = registry()
     if not reg:
         return ""
-    items = [f"{k} ({s.name}, {s.unit or 'állapot'})"
-             for k, s in reg.sensors.items() if "human" in s.access]
+    sensors = accessible(reg)
+    keys = context().sensor_keys
+    if keys is not None:
+        sensors = {k: sensors[k] for k in keys if k in sensors}
+    items = [f"{k} ({s.name}, {s.unit or 'állapot'})" for k, s in sensors.items()]
     more = f" és még {len(items) - limit}" if len(items) > limit else ""
-    return "Elérhető szenzorok: " + "; ".join(items[:limit]) + more + "."
+    hint = " (A többi szenzor a find_sensors eszközzel kereshető.)" if keys is not None else ""
+    return "Elérhető szenzorok: " + "; ".join(items[:limit]) + more + "." + hint
+
+
+# --- szenzor-előszűrés (TERV.md 7. pont, tool-hívó ciklus 1. lépés) -------------
+# Mennyiségenként a magyar kulcsszavak; a toldalékok miatt szótő-egyezést nézünk.
+QUANTITY_WORDS: dict[str, list[str]] = {
+    "temperature": ["hőmérséklet", "hőfok", "fok", "meleg", "hideg", "hűvös", "temperature"],
+    "cpu_temperature": ["hőmérséklet", "fok", "meleg", "cpu", "processzor", "temperature"],
+    "humidity": ["páratartalom", "pára", "nedves", "száraz", "humidity"],
+    "pressure": ["légnyomás", "nyomás", "pressure"],
+    "co2": ["co2", "szén-dioxid", "levegő", "szellőz", "szellőztet"],
+    "illuminance": ["fény", "fényerő", "világos", "sötét"],
+    "pm25": ["por", "szálló", "pm2.5", "pm25", "levegőminőség"],
+    "power": ["teljesítmény", "fogyasztás", "fogyaszt", "áram", "watt", "power"],
+    "energy": ["energia", "fogyasztás", "fogyaszt", "kwh", "villany", "energy"],
+    "voltage": ["feszültség", "volt"],
+    "current": ["áramerősség", "amper"],
+    "contact": ["nyitva", "zárva", "nyit", "ablak", "ajtó"],
+    "occupancy": ["mozgás", "jelenlét", "van-e valaki"],
+    "water_leak": ["szivárgás", "beázás", "víz"],
+    "relay": ["relé", "bekapcsol", "kapcsol"],
+    "heating": ["fűtés", "kazán", "fűt"],
+    "battery": ["akku", "akkumulátor", "elem", "battery"],
+    "linkquality": ["jelerősség", "kapcsolat"],
+    "rssi": ["jelerősség", "wifi"],
+}
+_WORD_RE = re.compile(r"[\w.\-]+", re.UNICODE)
+
+
+_STOP = {"a", "az", "egy", "és", "van", "volt", "lesz", "mi", "mit", "mennyi", "hány", "hogy",
+         "most", "is", "meg", "ma", "the", "is", "of", "in"}
+
+
+def _words(text: str) -> list[str]:
+    words = (w.strip(".-") for w in _WORD_RE.findall(text.casefold().replace("_", " ")))
+    return [w for w in words if w and w not in _STOP]
+
+
+def _match(token: str, word: str) -> bool:
+    """Szótő-egyezés: „nappaliban” ~ „nappali”, „hőmérsékletét” ~ „hőmérséklet”."""
+    if token == word:
+        return True
+    if len(word) >= 3 and token.startswith(word):
+        return True
+    return len(token) >= 4 and word.startswith(token)
+
+
+def sensor_score(reg: RegistryData, key: str, s: Sensor, tokens: list[str]) -> int:
+    loc = reg.locations.get(s.location)
+    loc_words = set(_words(s.location))
+    if loc:
+        loc_words |= {w for t in (loc.name, *loc.aliases) for w in _words(t)}
+    own = {w for t in (key, s.name, *s.aliases) for w in _words(t)}
+    qty = {w for t in QUANTITY_WORDS.get(s.quantity, []) for w in _words(t)}
+    score = 0
+    for tok in tokens:
+        if any(_match(tok, w) for w in loc_words):
+            score += 2
+        if any(_match(tok, w) for w in qty):
+            score += 2
+        if any(_match(tok, w) for w in own - loc_words - qty):
+            score += 1
+    return score
+
+
+def rank_sensors(reg: RegistryData, text: str, sensors: dict[str, Sensor] | None = None
+                 ) -> list[tuple[str, int]]:
+    tokens = _words(text)
+    sensors = accessible(reg) if sensors is None else sensors
+    ranked = [(k, sensor_score(reg, k, s, tokens)) for k, s in sensors.items()]
+    ranked.sort(key=lambda x: -x[1])
+    return ranked
+
+
+def prefilter(question: str, limit: int = PREFILTER_LIMIT) -> list[str] | None:
+    """A kérdéshez illő szenzorok kulcsai; None, ha kevés a szenzor és mind mehet."""
+    reg = registry()
+    if reg is None:
+        return None
+    sensors = accessible(reg)
+    if len(sensors) <= limit:
+        return None
+    ranked = rank_sensors(reg, question, sensors)
+    hits = [k for k, sc in ranked if sc > 0][:limit]
+    return hits or [k for k, _ in ranked[:limit]]
+
+
+def relations_text(keys: list[str] | None, limit: int = 5) -> str:
+    """A releváns ismert összefüggések (relations.yaml) a system promptba."""
+    reg = registry()
+    if reg is None or not reg.relations:
+        return ""
+    rels = reg.relations if keys is None else reg.relations_for(keys)
+    if not rels:
+        return ""
+    return "Ismert összefüggések az otthonban: " + " ".join(r.description for r in rels[:limit])
 
 
 def resolve_sensors(reg: RegistryData, names) -> tuple[list[str], list[str]]:
@@ -84,7 +212,7 @@ def resolve_sensors(reg: RegistryData, names) -> tuple[list[str], list[str]]:
         if not n:
             continue
         t = n.casefold()
-        key = next((k for k, s in reg.sensors.items()
+        key = next((k for k, s in accessible(reg).items()
                     if t in (k, s.name.casefold(), *(a.casefold() for a in s.aliases))), None)
         if key is None:
             unknown.append(n)
@@ -175,12 +303,22 @@ def resolve_range(start_text: str | None, end_text: str | None,
     return start, end
 
 
-def choose_every(span: timedelta, sampling: timedelta | None) -> timedelta:
-    """A legkisebb „kerek” lépés, amivel legfeljebb MAX_POINTS pont lesz."""
+def choose_every(span: timedelta, sampling: timedelta | None,
+                 max_points: int = MAX_POINTS) -> timedelta:
+    """A legkisebb „kerek” lépés, amivel legfeljebb max_points pont lesz."""
     for step in NICE_STEPS:
-        if span / step <= MAX_POINTS and (sampling is None or step >= sampling):
+        if span / step <= max_points and (sampling is None or step >= sampling):
             return step
     return NICE_STEPS[-1]
+
+
+def check_max_range(tool_name: str, start: datetime, end: datetime) -> None:
+    """A tools.yaml max_range korlátja (ValueError, ha túl hosszú az időszak)."""
+    reg = registry()
+    pol = reg.tools.get(tool_name) if reg else None
+    if pol and pol.max_range and end - start > pol.max_range:
+        raise ValueError(f"legfeljebb {fmt_step(pol.max_range)} hosszú időszak kérdezhető le "
+                         f"ezzel az eszközzel ({tool_name})")
 
 
 def align_start(start: datetime, step: timedelta) -> datetime:
@@ -233,7 +371,7 @@ def _round(v: float | None) -> float | None:
 # --- eszközök -----------------------------------------------------------------
 def _error_unknown(reg: RegistryData, unknown: list[str]) -> dict:
     return {"error": f"ismeretlen szenzor: {', '.join(unknown)}",
-            "available_sensors": [k for k, s in reg.sensors.items() if "human" in s.access]}
+            "available_sensors": list(accessible(reg))}
 
 
 def _state_text(sensor: Sensor, value: float) -> str | None:
@@ -286,6 +424,8 @@ async def get_latest(sensors=None) -> dict:
         age = now - p.time
         item.update(value=_round(p.value), unit=s.unit,
                     time=fmt_when(p.time, now), age=fmt_age(age))
+        if context().channel == "machine":
+            item["ts"] = int(p.time.timestamp())     # gépi kliensnek (ESP32) Unix-időbélyeg
         state = _state_text(s, p.value)
         if state:
             item["state"] = state
@@ -358,6 +498,7 @@ async def get_range(sensors=None, start: str | None = None, end: str | None = No
         tz = tz_of(src.timezone)
         now = datetime.now(tz)
         t0, t1 = resolve_range(start, end, now)
+        check_max_range("get_range", t0, t1)
         every = choose_every(t1 - t0, s.sampling)
         t0 = align_start(t0, every)
         item: dict = {"sensor": key, "name": s.name, "unit": s.unit,
@@ -399,5 +540,222 @@ async def get_range(sensors=None, start: str | None = None, end: str | None = No
     return {"results": results}
 
 
+def reader(reg: RegistryData, s: Sensor) -> InfluxReader:
+    return InfluxReader(_influx_source(reg, s), _http)
+
+
+def _when_text(t0: datetime, t1: datetime, now: datetime) -> str:
+    return f"{fmt_when(t0, now)} – {fmt_when(t1, now)}"
+
+
+@tool(
+    name="find_sensors",
+    description=(
+        "Szenzorok keresése a registryben szöveg, hely vagy mennyiség alapján. Használd, ha a "
+        "kérdéshez illő szenzor nincs az ismert listában, vagy a felhasználó azt kérdezi, "
+        "milyen szenzorok vannak (pl. egy helyiségben)."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Keresőszöveg, pl. 'fürdő pára' vagy 'fogyasztás'."},
+            "location": {"type": "string", "description": "Hely neve, pl. 'nappali' (elhagyható)."},
+        },
+        "required": [],
+    },
+    label="🔎 szenzorok keresése",
+    available=lambda: registry() is not None,
+)
+async def find_sensors(query: str = "", location: str | None = None) -> dict:
+    reg = registry()
+    if reg is None:
+        return {"error": "a szenzorleírás (registry) nem tölthető be"}
+    sensors = accessible(reg)
+    if location:
+        loc = reg.match_location(location)
+        if loc is None:
+            return {"error": f"ismeretlen hely: {location}",
+                    "locations": {k: l.name for k, l in reg.locations.items()}}
+        sensors = {k: s for k, s in sensors.items() if s.location == loc}
+    ranked = rank_sensors(reg, query, sensors) if query else [(k, 1) for k in sensors]
+    hits = [k for k, sc in ranked if sc > 0] or ([] if query else list(sensors))
+    out = [{"sensor": k, "name": reg.sensors[k].name, "unit": reg.sensors[k].unit or "állapot",
+            "location": reg.locations[reg.sensors[k].location].name} for k in hits[:PREFILTER_LIMIT]]
+    if not out:
+        return {"sensors": [], "note": "nincs ilyen szenzor"}
+    return {"sensors": out, "more": max(0, len(hits) - PREFILTER_LIMIT)}
+
+
+async def make_plot(keys: list[str], start: str | None, end: str | None
+                    ) -> tuple[bytes, str, list[dict]]:
+    """Grafikon a szenzorokról: (PNG, felirat, rövid statisztika szenzoronként)."""
+    reg = registry()
+    if reg is None:
+        raise ValueError("a szenzorleírás (registry) nem tölthető be")
+    first = reg.sensor(keys[0])
+    tz = tz_of(_influx_source(reg, first).timezone)
+    now = datetime.now(tz)
+    t0, t1 = resolve_range(start, end, now)
+    check_max_range("plot", t0, t1)
+    series, summary = [], []
+    for key in keys:
+        s = reg.sensor(key)
+        every = choose_every(t1 - t0, s.sampling, PLOT_POINTS)
+        r = await reader(reg, s).range(s, align_start(t0, every), t1, every, "mean")
+        if not r.series:
+            summary.append({"sensor": key, "status": "nincs adat ebben az időszakban"})
+            continue
+        series.append(plotting.Series(s.name, s.unit, [p.time for p in r.series],
+                                      [p.value for p in r.series], step=s.is_state))
+        item = {"sensor": key, "mean": _round(r.mean)}
+        if r.min:
+            item.update(min=_round(r.min.value), min_time=fmt_when(r.min.time, now))
+        if r.max:
+            item.update(max=_round(r.max.value), max_time=fmt_when(r.max.time, now))
+        summary.append(item)
+    if not series:
+        raise ValueError("egyik szenzorhoz sincs adat ebben az időszakban")
+    title = ", ".join(x.label for x in series) + f"  ({_when_text(t0, t1, now)})"
+    png = plotting.render(series, title, tz, t0, t1)
+    return png, title, summary
+
+
+@tool(
+    name="plot",
+    description=lambda: (
+        "Grafikon (kép) egy vagy több szenzor adatairól egy időszakra; a képet a felhasználó "
+        "külön megkapja. Használd, ha a felhasználó grafikont, ábrát, diagramot kér, vagy azt, "
+        "hogy 'mutasd' vagy 'rajzold ki'. Legfeljebb két különböző mértékegység lehet egy ábrán. "
+        + sensor_list_text()
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "sensors": {"type": "array", "items": {"type": "string"},
+                        "description": "Szenzorkulcsok a listából."},
+            "start": {"type": "string",
+                      "description": "Kezdet, pl. -24h, -3d, -7d, today, yesterday. Alapból -24h."},
+            "end": {"type": "string", "description": "Vége; hagyd el, ha a mostani időpontig kell."},
+        },
+        "required": ["sensors"],
+    },
+    label="📊 grafikon készítése",
+    available=available,
+)
+async def plot_tool(sensors=None, start: str | None = None, end: str | None = None) -> dict:
+    reg = registry()
+    if reg is None:
+        return {"error": "a szenzorleírás (registry) nem tölthető be"}
+    keys, unknown = resolve_sensors(reg, sensors)
+    if unknown or not keys:
+        return _error_unknown(reg, unknown or ["(nincs megadva)"])
+    try:
+        png, title, summary = await make_plot(keys[:6], start, end)
+    except (ValueError, InfluxError) as e:
+        return {"error": str(e)}
+    attach("photo", "grafikon.png", png, caption=title)
+    return {"status": "a grafikon elkészült, a felhasználó képként megkapja – ne írd le "
+                      "részletesen, elég 1-2 mondat", "results": summary}
+
+
+def _parse_every(every: str | None) -> timedelta | None:
+    if not every or str(every).strip().casefold() in ("raw", "nyers", "none", "0"):
+        return None
+    return registry_loader.parse_duration(str(every).strip())
+
+
+async def export_rows(keys: list[str], start: str | None, end: str | None,
+                      every: str | None) -> tuple[list[dict], str]:
+    """Az exportálandó sorok ({time, sensor, value, unit}) és az időszak leírása."""
+    reg = registry()
+    if reg is None:
+        raise ValueError("a szenzorleírás (registry) nem tölthető be")
+    pol = reg.tools.get("export_data")
+    max_rows = (pol.max_rows if pol and pol.max_rows else DEFAULT_MAX_ROWS)
+    step = _parse_every(every)
+    rows: list[dict] = []
+    period = ""
+    for key in keys:
+        s = reg.sensor(key)
+        tz = tz_of(_influx_source(reg, s).timezone)
+        now = datetime.now(tz)
+        t0, t1 = resolve_range(start, end, now)
+        check_max_range("export_data", t0, t1)
+        if step is not None:
+            t0 = align_start(t0, step)          # az első ablak se legyen csonka
+        period = _when_text(t0, t1, now)
+        pts = await reader(reg, s).points(s, t0, t1, step, limit=max_rows + 1)
+        rows += [{"time": p.time.astimezone(tz).isoformat(timespec="seconds"), "sensor": key,
+                  "value": round(p.value, 3), "unit": s.unit} for p in pts]
+        if len(rows) > max_rows:
+            raise ValueError(f"több mint {max_rows} sor lenne – adj meg összesítést "
+                             "(every, pl. 5m vagy 1h), vagy rövidebb időszakot")
+    return rows, period
+
+
+def rows_to_csv(rows: list[dict]) -> bytes:
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=";")
+    w.writerow(["time", "sensor", "value", "unit"])
+    for r in rows:
+        w.writerow([r["time"], r["sensor"], r["value"], r["unit"]])
+    return buf.getvalue().encode("utf-8-sig")   # Excel is helyesen nyitja meg
+
+
+@tool(
+    name="export_data",
+    description=lambda: (
+        "Szenzoradatok exportálása fájlba (CSV vagy JSON) egy időszakra; a fájlt a felhasználó "
+        "külön megkapja. Használd, ha a felhasználó letölthető adatot, táblázatot, CSV-t, "
+        "nyers adatot kér. " + sensor_list_text()
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "sensors": {"type": "array", "items": {"type": "string"},
+                        "description": "Szenzorkulcsok a listából."},
+            "start": {"type": "string", "description": "Kezdet, pl. -24h, -7d, yesterday. Alapból -24h."},
+            "end": {"type": "string", "description": "Vége; hagyd el, ha a mostani időpontig kell."},
+            "every": {"type": "string",
+                      "description": "Összesítés lépése, pl. 5m, 1h, 1d; hagyd el a nyers adathoz."},
+            "format": {"type": "string", "enum": ["csv", "json"], "description": "Alapból csv."},
+        },
+        "required": ["sensors"],
+    },
+    label="📄 adatok exportálása",
+    available=available,
+)
+async def export_data(sensors=None, start: str | None = None, end: str | None = None,
+                      every: str | None = None, format: str = "csv") -> dict:
+    reg = registry()
+    if reg is None:
+        return {"error": "a szenzorleírás (registry) nem tölthető be"}
+    keys, unknown = resolve_sensors(reg, sensors)
+    if unknown or not keys:
+        return _error_unknown(reg, unknown or ["(nincs megadva)"])
+    try:
+        rows, period = await export_rows(keys, start, end, every)
+    except (ValueError, InfluxError) as e:
+        return {"error": str(e)}
+    if not rows:
+        return {"status": "nincs adat ebben az időszakban"}
+    name = "_".join(k.replace(".", "-") for k in keys[:3])
+    if format == "json":
+        data = json.dumps(rows, ensure_ascii=False, indent=1).encode("utf-8")
+        attach("document", f"{name}.json", data, caption=period, rows=len(rows), format="json")
+    else:
+        attach("document", f"{name}.csv", rows_to_csv(rows), caption=period, rows=len(rows),
+               format="csv")
+    return {"status": "a fájl elkészült, a felhasználó külön megkapja", "rows": len(rows),
+            "period": period, "format": format if format == "json" else "csv"}
+
+
 async def aclose() -> None:
     await _http.aclose()
+
+
+# A további eszközmodulok ennek a modulnak a függvényeit használják, ezért a végén töltjük
+# be őket (az import regisztrálja az eszközeiket). A sorrend a modell eszközlistájáé.
+import analytics  # noqa: E402,F401  correlate, compare_periods, detect_anomalies
+import docs  # noqa: E402,F401       search_docs
+import control  # noqa: E402,F401    device_control

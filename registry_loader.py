@@ -2,6 +2,11 @@
 
 A registry írja le, milyen adatforrások, helyek és szenzorok vannak (TERV.md 6.
 pont), és hogy az egyes szenzorok adata hol található az InfluxDB-ben (9.1 pont).
+Opcionális fájlok (ha hiányoznak, üresnek számítanak):
+    relations.yaml   ismert összefüggések, szenzorcsoportok (6.4)
+    actuators.yaml   vezérelhető eszközök, műveletek, korlátok (6.5)
+    tools.yaml       eszközök engedélyezése, felhasználók, gépi kliensek (6.6)
+A registry helye a REGISTRY_DIR környezeti változóval felülírható.
 
 Ellenőrzés betöltéskor:
     - minden fájl a sémának megfelelő (elírt vagy ismeretlen kulcs is hiba)
@@ -36,6 +41,13 @@ log = logging.getLogger("bot")
 
 DEFAULT_DIR = Path(__file__).with_name("registry")
 FILES = ("sources.yaml", "locations.yaml", "sensors.yaml")
+OPTIONAL_FILES = ("relations.yaml", "actuators.yaml", "tools.yaml")
+
+
+def default_dir() -> Path:
+    """A registry mappája: REGISTRY_DIR, ha meg van adva, különben a registry/."""
+    env = os.getenv("REGISTRY_DIR")
+    return Path(env) if env else DEFAULT_DIR
 
 # InfluxDB-séma (TERV.md 9.1): measurement → field → mértékegység
 SCHEMA: dict[str, dict[str, str]] = {
@@ -226,11 +238,213 @@ class SensorsFile(_Model):
     sensors: dict[Annotated[str, Field(pattern=SENSOR_KEY_RE)], Sensor]
 
 
+# --- relations.yaml -----------------------------------------------------------
+class Relation(_Model):
+    id: str
+    description: str
+    cause: str | None = None
+    effect: str | list[str] | None = None
+    signals: list[str] = []
+    expected: Literal["positive", "negative"] | None = None
+    lag: Duration | None = None
+
+    @property
+    def sensor_keys(self) -> list[str]:
+        effect = [self.effect] if isinstance(self.effect, str) else (self.effect or [])
+        return [k for k in [self.cause, *effect, *self.signals] if k]
+
+
+class RelationsFile(_Model):
+    relations: list[Relation] = []
+    groups: dict[str, list[str]] = {}
+
+
+# --- actuators.yaml -----------------------------------------------------------
+_PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
+_RATE_RE = re.compile(r"^\s*(\d+)\s*/\s*(\d*)\s*(m|h|d)\s*$")
+_HHMM_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
+
+
+class ParamSpec(_Model):
+    type: Literal["number", "integer"] = "number"
+    min: float
+    max: float
+    step: float | None = None
+    unit: str = ""
+
+    @model_validator(mode="after")
+    def _check(self) -> "ParamSpec":
+        if self.min > self.max:
+            raise ValueError(f"a min ({self.min}) nagyobb a max-nál ({self.max})")
+        if self.step is not None and self.step <= 0:
+            raise ValueError("a step pozitív szám legyen")
+        return self
+
+
+class HttpRequest(_Model):
+    verb: Literal["GET", "POST"] = "GET"
+    path: str
+    body: str | None = None
+
+
+class Expect(_Model):
+    """A végrehajtás ellenőrzése a state_sensor alapján (pl. kikapcsolás után < 5 W)."""
+    above: float | None = None
+    below: float | None = None
+
+
+class Action(_Model):
+    name: str | None = None                 # magyar megnevezés (gombokhoz, üzenetekhez)
+    aliases: list[str] = []
+    method: Literal["http", "mqtt"]
+    request: HttpRequest | None = None      # http
+    topic: str | None = None                # mqtt
+    payload: str | None = None              # mqtt
+    params: dict[Annotated[str, Field(pattern=r"^[a-z_][a-z0-9_]*$")], ParamSpec] = {}
+    max_duration: Duration | None = None    # ennyi idő után automatikus visszaállítás
+    revert: str | None = None               # a visszaállító művelet neve
+    expect: Expect | None = None
+
+    @model_validator(mode="after")
+    def _check(self) -> "Action":
+        if self.method == "http":
+            if self.request is None:
+                raise ValueError("http műveletnél a request (verb, path) kötelező")
+            templates = [self.request.path, self.request.body or ""]
+        else:
+            if not self.topic or self.payload is None:
+                raise ValueError("mqtt műveletnél a topic és a payload kötelező")
+            templates = [self.topic, self.payload]
+        used = {m for t in templates for m in _PLACEHOLDER_RE.findall(t)}
+        if used - set(self.params):
+            raise ValueError(f"a sablonban szereplő paraméter nincs a params között: "
+                             f"{', '.join(sorted(used - set(self.params)))}")
+        if set(self.params) - used:
+            raise ValueError(f"a params között olyan paraméter is van, amit a sablon nem használ: "
+                             f"{', '.join(sorted(set(self.params) - used))}")
+        if self.max_duration and not self.revert:
+            raise ValueError("max_duration mellé a revert (visszaállító művelet) is kell")
+        return self
+
+
+class Actuator(_Model):
+    name: str
+    aliases: list[str] = []
+    location: str | None = None
+    device: Device | None = None
+    mqtt_source: str | None = None          # alapból az egyetlen mqtt forrás
+    state_sensor: str | None = None
+    verify_delay: Duration = timedelta(seconds=8)
+    actions: dict[Annotated[str, Field(pattern=r"^[a-z_][a-z0-9_]*$")], Action]
+    confirm: Literal["always", "never"] = "always"
+    channels: list[Literal["human", "machine"]] = ["human"]
+    machine_clients: list[str] = []
+    roles: list[Literal["admin", "user"]] = ["admin", "user"]
+    rate_limit: str | None = None           # pl. 6/h, 20/d, 3/10m
+    quiet_hours: str | None = None          # pl. 22:00-06:00 – ekkor nem kapcsolható
+
+    @field_validator("rate_limit")
+    @classmethod
+    def _rate(cls, v):
+        if v is not None and not _RATE_RE.match(v):
+            raise ValueError(f"érvénytelen rate_limit: {v!r} (pl. 6/h, 20/d, 3/10m)")
+        return v
+
+    @field_validator("quiet_hours")
+    @classmethod
+    def _quiet(cls, v):
+        if v is not None and not _HHMM_RE.match(v):
+            raise ValueError(f"érvénytelen quiet_hours: {v!r} (pl. 22:00-06:00)")
+        return v
+
+    @model_validator(mode="after")
+    def _check(self) -> "Actuator":
+        for key, a in self.actions.items():
+            if a.revert and a.revert not in self.actions:
+                raise ValueError(f"{key}: a revert művelet ({a.revert}) nem létezik")
+            if a.revert and self.actions[a.revert].params:
+                raise ValueError(f"{key}: a revert művelet ({a.revert}) nem kérhet paramétert")
+            if a.method == "http" and not (self.device and self.device.url):
+                raise ValueError(f"{key}: http művelethez a device.url kötelező")
+        return self
+
+    def rate(self) -> tuple[int, timedelta] | None:
+        if not self.rate_limit:
+            return None
+        m = _RATE_RE.match(self.rate_limit)
+        n, mult, unit = int(m.group(1)), int(m.group(2) or 1), m.group(3)
+        return n, timedelta(**{_UNITS[unit]: mult})
+
+    def quiet(self) -> tuple[int, int] | None:
+        """A csendes időszak kezdete és vége percben (éjfél óta)."""
+        if not self.quiet_hours:
+            return None
+        h1, m1, h2, m2 = map(int, _HHMM_RE.match(self.quiet_hours).groups())
+        return h1 * 60 + m1, h2 * 60 + m2
+
+
+class ActuatorsFile(_Model):
+    actuators: dict[Annotated[str, Field(pattern=NAME_RE)], Actuator] = {}
+
+
+# --- tools.yaml ---------------------------------------------------------------
+Channel = Literal["human", "machine"]
+
+
+class ToolPolicy(_Model):
+    enabled: bool = True
+    channels: list[Channel] = ["human", "machine"]
+    max_range: Duration | None = None
+    max_points: int | None = None
+    max_rows: int | None = None
+    note: str | None = None
+
+
+class TelegramUser(_Model):
+    id: int
+    name: str = ""
+    role: Literal["admin", "user"] = "user"
+
+
+class Users(_Model):
+    telegram: list[TelegramUser] = []
+
+
+class ApiClient(_Model):
+    transport: Literal["rest", "mqtt"]
+    key_env: str | None = None              # rest: az API-kulcs környezeti változója
+    mqtt_user: str | None = None
+    allow_tools: list[str] = []
+    format: Literal["json", "compact"] = "json"
+
+    @model_validator(mode="after")
+    def _check(self) -> "ApiClient":
+        if self.transport == "rest" and not self.key_env:
+            raise ValueError("rest kliensnél a key_env kötelező")
+        return self
+
+    @property
+    def key(self) -> str | None:
+        return os.getenv(self.key_env) if self.key_env else None
+
+
+class ToolsFile(_Model):
+    tools: dict[str, ToolPolicy] = {}
+    users: Users = Users()
+    api_clients: dict[Annotated[str, Field(pattern=NAME_RE)], ApiClient] = {}
+
+
 # --- a teljes registry --------------------------------------------------------
 class RegistryData(_Model):
     sources: dict[str, Source]
     locations: dict[str, Location]
     sensors: dict[str, Sensor]
+    relations: list[Relation] = []
+    groups: dict[str, list[str]] = {}
+    actuators: dict[str, Actuator] = {}
+    tools: dict[str, ToolPolicy] = {}
+    users: Users = Users()
+    api_clients: dict[str, ApiClient] = {}
 
     @model_validator(mode="after")
     def _cross_check(self) -> "RegistryData":
@@ -260,9 +474,59 @@ class RegistryData(_Model):
             if ident in seen:
                 errors.append(f"{key}: ugyanarra az adatra mutat, mint {seen[ident]}")
             seen[ident] = key
+        for rel in self.relations:
+            for k in rel.sensor_keys:
+                if k not in self.sensors:
+                    errors.append(f"relations → {rel.id}: ismeretlen szenzor: {k}")
+        for name, keys in self.groups.items():
+            for k in keys:
+                if k not in self.sensors:
+                    errors.append(f"groups → {name}: ismeretlen szenzor: {k}")
+        for name, c in self.api_clients.items():
+            if c.transport == "mqtt" and c.mqtt_user and c.mqtt_user != name:
+                errors.append(f"api_clients → {name}: az MQTT-felhasználónév ({c.mqtt_user}) "
+                              "egyezzen a kliens nevével (a Mosquitto ACL a llm/req/<felhasználó> "
+                              "topicot engedi)")
+        mqtt_sources = [k for k, s in self.sources.items() if s.type == "mqtt"]
+        for key, a in self.actuators.items():
+            if a.location and a.location not in self.locations:
+                errors.append(f"actuators → {key}: ismeretlen hely: {a.location!r}")
+            if a.state_sensor and a.state_sensor not in self.sensors:
+                errors.append(f"actuators → {key}: ismeretlen state_sensor: {a.state_sensor}")
+            for c in a.machine_clients:
+                if c not in self.api_clients:
+                    errors.append(f"actuators → {key}: a machine_clients-ben ismeretlen kliens: {c}")
+            if a.machine_clients and "machine" not in a.channels:
+                errors.append(f"actuators → {key}: machine_clients csak a machine csatornával együtt adható meg")
+            if any(x.method == "mqtt" for x in a.actions.values()):
+                src = a.mqtt_source or (mqtt_sources[0] if len(mqtt_sources) == 1 else None)
+                if src is None or src not in mqtt_sources:
+                    errors.append(f"actuators → {key}: mqtt művelethez kell egy mqtt forrás "
+                                  "(sources.yaml), több esetén mqtt_source-szal megadva")
         if errors:
             raise ValueError("\n".join(errors))
         return self
+
+    def mqtt_source_of(self, actuator: Actuator) -> "MqttSource | None":
+        names = [k for k, s in self.sources.items() if s.type == "mqtt"]
+        name = actuator.mqtt_source or (names[0] if len(names) == 1 else None)
+        src = self.sources.get(name) if name else None
+        return src if isinstance(src, MqttSource) else None
+
+    def find_actuator(self, text: str) -> str | None:
+        """Vezérelhető eszköz kulcsa kulcs, név vagy alias alapján."""
+        t = str(text).strip().casefold()
+        for key, a in self.actuators.items():
+            if t in (key, a.name.casefold(), *(x.casefold() for x in a.aliases)):
+                return key
+        return None
+
+    def relations_for(self, keys) -> list[Relation]:
+        ks = set(keys)
+        return [r for r in self.relations if ks & set(r.sensor_keys)]
+
+    def telegram_user(self, user_id: int) -> TelegramUser | None:
+        return next((u for u in self.users.telegram if u.id == user_id), None)
 
     # --- lekérdező segédek ---
     def sensor(self, key: str) -> Sensor:
@@ -302,6 +566,16 @@ def _construct_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bo
 
 
 _UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
+
+# YAML 1.2 szerinti logikai értékek: csak true / false. A PyYAML (YAML 1.1) az on / off /
+# yes / no szavakat is bool-nak olvasná – így az `on:` / `off:` művelet kulcsa True / False lenne.
+_UniqueKeyLoader.yaml_implicit_resolvers = {
+    ch: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:bool"]
+    for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+for _ch in "tTfF":
+    _UniqueKeyLoader.yaml_implicit_resolvers.setdefault(_ch, []).append(
+        ("tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")))
 
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
@@ -354,7 +628,7 @@ def _format_validation(file: str, e: ValidationError) -> str:
     return "\n".join(lines)
 
 
-def _read_yaml(path: Path) -> dict:
+def _read_yaml(path: Path, optional: bool = False) -> dict:
     try:
         with path.open(encoding="utf-8") as f:
             data = yaml.load(f, Loader=_UniqueKeyLoader)
@@ -362,18 +636,27 @@ def _read_yaml(path: Path) -> dict:
         raise RegistryError(f"hiányzó fájl: {path}") from None
     except yaml.YAMLError as e:
         raise RegistryError(f"{path.name}: YAML-hiba: {e}") from None
+    if data is None and optional:
+        return {}                     # csak megjegyzéseket tartalmazó opcionális fájl
     if not isinstance(data, dict):
         raise RegistryError(f"{path.name}: a fájl tartalma nem kulcs–érték lista")
     return _expand_env(data, path.name)
 
 
-def load(directory: Path = DEFAULT_DIR) -> RegistryData:
+def load(directory: Path | None = None) -> RegistryData:
     """A registry egyszeri betöltése; hiba esetén RegistryError."""
-    directory = Path(directory)
+    directory = Path(directory) if directory else default_dir()
     parts: dict[str, Any] = {}
-    for file, model in zip(FILES, (SourcesFile, LocationsFile, SensorsFile)):
+    models = {"sources.yaml": SourcesFile, "locations.yaml": LocationsFile,
+              "sensors.yaml": SensorsFile, "relations.yaml": RelationsFile,
+              "actuators.yaml": ActuatorsFile, "tools.yaml": ToolsFile}
+    for file, model in models.items():
+        path = directory / file
+        if file in OPTIONAL_FILES and not path.exists():
+            continue
+        raw = _read_yaml(path, optional=file in OPTIONAL_FILES)
         try:
-            parsed = model.model_validate(_read_yaml(directory / file))
+            parsed = model.model_validate(raw)
         except ValidationError as e:
             raise RegistryError(_format_validation(file, e)) from None
         parts.update(dict(parsed))
@@ -394,8 +677,8 @@ class Registry:
     régi marad érvényben, a hibaüzenet a `last_error`-ban van.
     """
 
-    def __init__(self, directory: Path = DEFAULT_DIR, check_interval: float = 2.0) -> None:
-        self.directory = Path(directory)
+    def __init__(self, directory: Path | None = None, check_interval: float = 2.0) -> None:
+        self.directory = Path(directory) if directory else default_dir()
         self.check_interval = check_interval
         self.last_error: str | None = None
         self.loaded_at: float = 0.0
@@ -407,7 +690,7 @@ class Registry:
 
     def _read_mtimes(self) -> tuple:
         return tuple((self.directory / f).stat().st_mtime_ns
-                     if (self.directory / f).exists() else None for f in FILES)
+                     if (self.directory / f).exists() else None for f in FILES + OPTIONAL_FILES)
 
     @property
     def data(self) -> RegistryData:
@@ -437,12 +720,16 @@ class Registry:
 # --- kézi ellenőrzés ----------------------------------------------------------
 def _summary(data: RegistryData) -> str:
     lines = [f"Források: {len(data.sources)}, helyek: {len(data.locations)}, "
-             f"szenzorok: {len(data.sensors)}", ""]
+             f"szenzorok: {len(data.sensors)}, összefüggések: {len(data.relations)}, "
+             f"vezérelhető eszközök: {len(data.actuators)}, gépi kliensek: {len(data.api_clients)}", ""]
     width = max(len(k) for k in data.sensors) if data.sensors else 0
     for key, s in data.sensors.items():
         q = s.query
         lines.append(f"  {key.ljust(width)}  {s.unit or '-':>4}  "
                      f"{q.measurement}.{q.field} @ {q.tags['sensor_id']}  ({s.name})")
+    for key, a in data.actuators.items():
+        lines.append(f"  {key}: {a.name} – {', '.join(a.actions)} "
+                     f"(megerősítés: {a.confirm}, csatorna: {', '.join(a.channels)})")
     return "\n".join(lines)
 
 
@@ -451,7 +738,7 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     from dotenv import load_dotenv  # a ${VALTOZO} hivatkozásokhoz
     load_dotenv(Path(__file__).with_name(".env"))
-    directory = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_DIR
+    directory = Path(sys.argv[1]) if len(sys.argv) > 1 else default_dir()
     try:
         data = load(directory)
     except RegistryError as e:

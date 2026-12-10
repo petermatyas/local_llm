@@ -17,3 +17,10 @@ sources:
     read_only: true
     retention: 365d
     timezone: Europe/Budapest
+
+  mqtt_haz:
+    type: mqtt
+    description: "Mosquitto a Pi-n – vezérlés és gépi csatorna"
+    url: "${MQTT_URL:-mqtt://localhost:1883}"
+    username_env: MQTT_USER
+    password_env: MQTT_PASSWORD

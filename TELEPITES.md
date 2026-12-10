@@ -1,6 +1,6 @@
 # Telepítési útmutató – lokális LLM + Telegram bot Raspberry Pi 5-ön
 
-Ez az útmutató a terv ([TERV.md](TERV.md)) első lépését írja le: egy Raspberry Pi 5-ön futó lokális nyelvi modellt, amellyel Telegramon lehet beszélgetni. A 10. pont az első szenzoradatot (a Pi CPU-hőmérsékletét) is beköti a szintén a Pi-n futó InfluxDB-n keresztül. Vezérlés **még nincs** benne, az erre épül rá később.
+Ez az útmutató a terv ([TERV.md](TERV.md)) megvalósítását írja le: egy Raspberry Pi 5-ön futó lokális nyelvi modellt, amellyel Telegramon lehet beszélgetni (1–9. pont). Erre épül rá lépésenként: szenzoradatok InfluxDB-ből (10.), MQTT-s Zigbee / ESP32 szenzorok (11.), grafikon, elemzés, riasztások (12.), eszközök vezérlése jóváhagyással (13.), gépi csatornák – REST API és MQTT (14–15.), hangüzenetek (16.). A 10. ponttól minden lépés elhagyható; a bot csak azt kínálja fel, ami be van állítva.
 
 A végeredmény:
 - Ollama szolgáltatás a Pi-n, a **Qwen3 4B** modellel, folyamatosan memóriában tartva;
@@ -184,12 +184,21 @@ A program Python fájljai a repó gyökerében vannak:
 | Fájl | Szerepe |
 |---|---|
 | `llm_chat.py` | közös rész: `.env` betöltése, Ollama-hívás folyamatos (streaming) válasszal, eszközhívások, előzmények, megállítás, bemelegítés, `/info` adatai |
-| `tools.py` | a modell által hívható eszközök (dátum/idő, időjárás) – lásd 5.1 |
-| `sensor_tools.py`, `influx_reader.py` | szenzor-lekérdező eszközök és az InfluxDB-olvasó – lásd 10. pont |
-| `registry_loader.py`, `registry/*.yaml` | a szenzorok leírása (mi hol mér, milyen mértékegységben) és annak ellenőrzése |
+| `tools.py` | a modell által hívható eszközök keretrendszere, jogosultságok; dátum/idő, időjárás – lásd 5.1 |
+| `sensor_tools.py`, `influx_reader.py` | szenzor-lekérdező eszközök (aktuális érték, időszak, keresés, grafikon, export) és az InfluxDB-olvasó – lásd 10. és 12. pont |
+| `analytics.py` | korreláció, időszak-összehasonlítás, anomáliák, éjszakai elemzés (12.) |
+| `plot.py` | grafikonrajzolás (matplotlib) |
+| `docs.py` | keresés a `registry/docs/*.md` leírásokban (ha vannak) |
+| `control.py`, `mqtt_util.py` | eszközök vezérlése: ellenőrzés, jóváhagyás, végrehajtás, időzítők (13.) |
+| `alerts.py` | küszöb- és offline-riasztások (12.3) |
+| `db.py` | SQLite-adatbázis (`data/local_llm.db`): napló, időzítők, riasztások, elemzések |
+| `machine.py`, `api_server.py`, `mqtt_gateway.py` | gépi csatornák: REST API (14.) és MQTT (15.) |
+| `voice.py` | hangüzenet átírása whisper.cpp-vel (16.) |
+| `registry_loader.py`, `registry/*.yaml` | a szenzorok, összefüggések, vezérelhető eszközök, jogosultságok leírása és ellenőrzése |
 | `influx_setup.py` | az InfluxDB egyszeri előkészítése (10.3) |
 | `tlgrm_bot.py` | Telegram-felület |
 | `terminal_bot.py` | terminálos felület (próbához, hibakereséshez) |
+| `eval.py`, `tests/` | modell-összehasonlító kérdéssor (17.) és tesztek |
 
 ### Letöltés és Python környezet
 
@@ -207,7 +216,7 @@ pip install -r requirements.txt
 Ha a repó privát, vagy nincs a Pi-n git hozzáférés, a fájlokat a saját gépedről is átmásolhatod (Windows PowerShellből):
 
 ```powershell
-scp -r llm_chat.py tools.py sensor_tools.py influx_reader.py registry_loader.py influx_setup.py tlgrm_bot.py terminal_bot.py registry deploy requirements.txt .env.example <felhasznalo>@raspberrypi.local:~/local_llm/
+scp -r *.py registry deploy tests requirements.txt .env.example <felhasznalo>@raspberrypi.local:~/local_llm/
 ```
 
 Frissítés később: `cd ~/local_llm && git pull && .venv/bin/pip install -r requirements.txt`, majd a bot újraindítása (lásd 7. pont).
@@ -237,6 +246,13 @@ nano .env
 | `INFLUX_URL`, `INFLUX_ORG` | az InfluxDB címe (a Pi-n `http://127.0.0.1:8086`) és szervezete (10.3); üres `INFLUX_TOKEN` mellett a szenzoreszközök ki vannak kapcsolva |
 | `INFLUX_TOKEN` | **csak olvasási** jogú InfluxDB-token, az `influx_setup.py` írja ki (10.3) |
 | `INFLUX_ADMIN_TOKEN` | a Pi-n hagyd üresen – csak az `influx_setup.py` egyszeri futtatásához kell, parancssorban megadva |
+| `NUM_CTX` | a modell kontextusmérete; üresen az Ollama `OLLAMA_CONTEXT_LENGTH`-ja (3. pont: 8192) érvényes. Az eszközleírások kb. 4700 tokent foglalnak, 4096 már kevés |
+| `REGISTRY_DIR`, `DB_PATH` | a registry mappa (alapból `registry/`) és az SQLite-adatbázis (alapból `data/local_llm.db`) |
+| `MQTT_URL`, `MQTT_USER`, `MQTT_PASSWORD` | a Mosquitto elérése (11. pont) |
+| `ALERTS_ENABLED`, `ALERT_INTERVAL`, `NIGHTLY_AT`, `NIGHTLY_REPORT` | riasztások és éjszakai elemzés (12.3) |
+| `API_ENABLED`, `API_HOST`, `API_PORT`, `API_KEY_…` | REST API (14. pont) |
+| `MQTT_GATEWAY_ENABLED`, `GATEWAY_MQTT_SOURCE` | MQTT gépi csatorna (15. pont) |
+| `WHISPER_CMD` | hangüzenetek (16. pont); üresen kikapcsolva |
 
 A `.env` fájlt a `llm_chat.py` a saját mappájából tölti be, ezért mindegy, honnan indítod a programot. A fájl beállításai felülírják az azonos nevű, máshol (pl. systemd-ben) megadott környezeti változókat.
 
@@ -260,6 +276,7 @@ Parancsok:
 | `/stop` | a folyamatban lévő válasz megállítása |
 | `/uj` | előzmények törlése, új beszélgetés |
 | `/info` | modell, memória, CPU hőmérséklet, elérhető eszközök, és az utolsó válasz adatai (hol ment el az idő, milyen eszközt hívott) |
+| `/sugo` | az összes parancs; a szenzoros és vezérlő parancsok a 12.1 pontban |
 
 ### 5.1 Eszközök: dátum, idő, időjárás
 
@@ -408,6 +425,13 @@ Gyakori műveletek:
 | A Pi CPU-hőmérséklete „offline”, régi értékkel | a Telegraf nem ír: `systemctl status telegraf`, `journalctl -u telegraf -n 30`; `401` a naplóban → rossz `INFLUX_WRITE_TOKEN` az `/etc/default/telegraf`-ban |
 | A `telegraf --test` semmit nem ír ki | az érzékelő neve nem `cpu_thermal…`: `printf '[[inputs.temp]]
 ' > /tmp/t.conf && telegraf --config /tmp/t.conf --test` kilistázza a neveket; a helyeset írd a `telegraf.conf` `tagpass` sorába |
+| Minden kérdésre azonnal hiba, a naplóban `exceeds the available context size` | kicsi a kontextus: `OLLAMA_CONTEXT_LENGTH=8192` (3. pont) vagy `NUM_CTX=8192` a `.env`-ben |
+| A modell kapcsolás helyett visszakérdez / nem jelenik meg a jóváhagyó gomb | `/info`: volt-e `device_control` hívás; ha nincs a `/info` eszközei között, üres vagy hibás a `registry/actuators.yaml` (`registry_loader.py`); gyenge modellnél a `/kapcsol` parancs modell nélkül is működik |
+| Vezérlésnél „Nem sikerült” / „nem igazolható” | az eszköz nem érhető el (HTTP-cím, MQTT-topic), vagy a `state_sensor` nem változott `verify_delay` alatt – `audit` tábla (13. pont), `journalctl -u llm-bot` |
+| MQTT: `Not authorized` / `Connection refused: not authorised` | rossz felhasználó / jelszó, vagy az ACL nem engedi a topicot: `/etc/mosquitto/acl`, utána `sudo systemctl reload mosquitto`; `journalctl -u mosquitto -n 30` |
+| Az MQTT-s szenzor adata nem jelenik meg | `mosquitto_sub -u telegraf -P '<jelszó>' -t '#' -v` – jön-e üzenet, `<forrás>/<hely>/<szenzor>` alakú-e a topic; `journalctl -u telegraf -n 30` |
+| A REST API `401` | rossz `X-API-Key`, vagy a kulcs környezeti változója (`key_env`) nincs a `.env`-ben |
+| A hangüzenetre „Nem sikerült a hangüzenet feldolgozása” | `ffmpeg -version`; a `WHISPER_CMD` kézzel futtatva egy WAV-fájlra működik-e |
 | `ModuleNotFoundError` induláskor | nem a virtuális környezet Pythonja fut: `source .venv/bin/activate`, majd `pip install -r requirements.txt` |
 
 ---
@@ -418,6 +442,8 @@ Gyakori műveletek:
 - Az Ollama API csak a Pi-n belülről érhető el (`127.0.0.1`). Ne állítsd `OLLAMA_HOST=0.0.0.0`-ra, mert akkor a hálózatról bárki használhatná.
 - Az InfluxDB tokenjei (10. pont) szűk jogúak: a bot csak olvasni, a Telegraf csak a nyers bucketbe írni tud. Az admin token nincs a Pi-n. Az InfluxDB csak a `127.0.0.1` címen figyel, a hálózatról nem érhető el (a webes felület ssh-alagúton, 10.5).
 - A modell által adott szöveg (pl. szenzornév, időpont) sosem kerül közvetlenül az InfluxDB-lekérdezésbe: a lekérdezés minden része a registryből jön.
+- Vezérlés (13. pont): a modell csak a `registry/actuators.yaml`-ben felsorolt eszközöket és műveleteket kérheti; az értéktartományt, a jogosultságot, a gyakoriságot a kód ellenőrzi, emberi csatornán gombos jóváhagyás kell, és minden lépés naplózva van. A HTTP-címek és MQTT-topicok a registryből jönnek, a modelltől csak a paraméter értéke (ellenőrizve).
+- A Mosquitto csak jelszóval érhető el, és minden felhasználó csak a saját topicjait látja (ACL). A REST API alapból csak a Pi-n belülről érhető el (`API_HOST=127.0.0.1`); ha a hálózatra nyitod, a kulcsok legyenek hosszúak (`openssl rand -hex 32`), és a routeren ne továbbítsd a portot.
 - A Telegram-üzenetek a Telegram szerverein mennek át (a botokkal folytatott beszélgetés nem végponttól végpontig titkosított). A modell maga lokálisan fut, de a kérdések és válaszok szövege áthalad a Telegramon.
 
 ---
@@ -581,9 +607,227 @@ Amíg ez a kapcsolat él, a böngészőben: `http://localhost:18086` (felhaszná
 
 ---
 
-## 11. Következő lépések
+## 11. MQTT: Mosquitto és a Zigbee / ESP32 szenzorok
 
-Ez a bot a [TERV.md](TERV.md) szerinti architektúra első darabja. Az eszközhívó ciklus (5.1 pont: dátum, idő, időjárás) és a szenzor-lekérdezés (10. pont) már kész. Ezután jön:
-1. további szenzorok: Mosquitto MQTT-bróker és Telegraf MQTT-bemenet a Zigbee / ESP32 eszközökhöz (TERV 9.1);
-2. grafikon-készítés (képként küldve a Telegramba);
-3. a vezérlési réteg megerősítő gombokkal, majd a gépi csatorna (REST, MQTT).
+A Zigbee-eszközök (Zigbee2MQTT-n keresztül) és a saját ESP32-k MQTT-n küldik a méréseiket. A **Mosquitto** bróker a Pi-n fut; a Telegraf innen olvassa a méréseket és írja az InfluxDB-be, a bot pedig ezen keresztül vezérel (13. pont) és fogadja a gépi kérdéseket (15. pont).
+
+```
+Zigbee2MQTT, ESP32 ──▶ Mosquitto ──▶ Telegraf ──▶ InfluxDB ◀── bot
+                          ▲                                   │
+                          └──── vezérlés, gépi válaszok ──────┘
+```
+
+### 11.1 Telepítés és felhasználók
+
+```bash
+sudo apt install -y mosquitto mosquitto-clients
+sudo cp ~/local_llm/deploy/mosquitto/local_llm.conf /etc/mosquitto/conf.d/
+sudo cp ~/local_llm/deploy/mosquitto/acl /etc/mosquitto/acl
+# felhasználók – mindegyiknél jelszót kér; az elsőnél -c hozza létre a fájlt
+sudo mosquitto_passwd -c /etc/mosquitto/passwd local_llm
+sudo mosquitto_passwd /etc/mosquitto/passwd telegraf
+sudo mosquitto_passwd /etc/mosquitto/passwd zigbee2mqtt
+sudo mosquitto_passwd /etc/mosquitto/passwd esp_szenzor
+sudo chown root:mosquitto /etc/mosquitto/passwd /etc/mosquitto/acl
+sudo chmod 640 /etc/mosquitto/passwd /etc/mosquitto/acl
+sudo systemctl enable mosquitto
+sudo systemctl restart mosquitto
+journalctl -u mosquitto -n 20
+```
+
+Minden felhasználó csak az ACL-ben ([deploy/mosquitto/acl](deploy/mosquitto/acl)) neki engedett topicokat éri el: a szenzorok csak mérést küldhetnek, a Telegraf csak olvas, a bot csak a vezérlő (`.../set`) és a gépi válasz topicokra írhat. Új MQTT-s vezérelhető eszköznél az ACL-t is bővíteni kell, utána `sudo systemctl reload mosquitto`.
+
+A bot `.env`-jébe (5. pont):
+
+```
+MQTT_URL=mqtt://127.0.0.1:1883
+MQTT_USER=local_llm
+MQTT_PASSWORD=<a local_llm jelszava>
+```
+
+és a `registry/sources.yaml` végén töröld a `# ` jeleket az `mqtt_haz` forrás elől.
+
+### 11.2 Telegraf MQTT-bemenet
+
+```bash
+sudo cp ~/local_llm/deploy/telegraf/telegraf.d/mqtt.conf /etc/telegraf/telegraf.d/
+echo 'MQTT_TELEGRAF_PASSWORD=<a telegraf MQTT-jelszava>' | sudo tee -a /etc/default/telegraf
+sudo systemctl restart telegraf
+journalctl -u telegraf -n 20
+```
+
+A topic formája `zigbee2mqtt/<hely>/<szenzor_id>` vagy `otthon/<hely>/<szenzor_id>`, a tartalma JSON. A Telegraf a topicból veszi a `room` és a `sensor_id` taget, a mezőket pedig a TERV 9.1 szerinti measurementekre osztja (`environment`: hőmérséklet, pára, CO2…; `energy`: teljesítmény, fogyasztás; `state`: ablak, mozgás, relé; `device`: elem, jelerősség).
+
+- **Zigbee2MQTT:** az eszköz `friendly_name`-je legyen `<hely>/<szenzor_id>` alakú, pl. `nappali/nappali_th`; a Zigbee2MQTT az `mqtt` beállításainál a `zigbee2mqtt` felhasználóval csatlakozzon.
+- **ESP32 / ESPHome:** `otthon/<hely>/<szenzor_id>` topicra küldjön JSON-t, pl. `{"temperature": 21.4, "humidity": 48}`, az `esp_szenzor` felhasználóval.
+
+Próba a Pi-n (fél perc múlva az InfluxDB-ben is megjelenik):
+
+```bash
+mosquitto_pub -u esp_szenzor -P '<jelszó>' -t otthon/nappali/proba -m '{"temperature": 21.5}'
+```
+
+Ezután a szenzort fel kell venni a `registry/sensors.yaml`-be (`measurement: environment`, `field: temperature`, `tags: { room: nappali, sensor_id: proba }`), és a bot már kérdezhető róla.
+
+---
+
+## 12. A bot funkciói: parancsok, grafikon, elemzés, riasztások
+
+### 12.1 Parancsok
+
+A gyors parancsok nem használják a nyelvi modellt, azonnal válaszolnak.
+
+| Parancs | Mit csinál |
+|---|---|
+| `/most [hely]` | a szenzorok aktuális értéke (pl. `/most nappali`) |
+| `/grafikon <szenzor> [időszak]` | grafikon képként, pl. `/grafikon nappali.homerseklet 24h`, `/grafikon kint.homerseklet,nappali.homerseklet 7d` |
+| `/szenzorok` | a szenzorok listája helyenként |
+| `/allapot` | melyik szenzor elérhető, mikor jött az utolsó adat |
+| `/napi [nap]` | az éjszakai elemzés összesítője (alapból a tegnapi), pl. `/napi 2026-12-08` |
+| `/eszkozok` | vezérelhető eszközök és futó időzítők |
+| `/kapcsol <eszköz> <művelet> [érték]` | vezérlés a modell nélkül, pl. `/kapcsol bojler ki`, `/kapcsol termosztát set_temperature 21` – ugyanúgy gombbal kell jóváhagyni |
+| `/reload` | (admin) a registry újratöltése és ellenőrzése |
+| `/stop_all` | (admin) vészleállító: minden időzített művelet azonnali visszaállítása (pl. locsoló zárása) |
+| `/start`, `/sugo`, `/stop`, `/uj`, `/info` | mint az 5. pontban |
+
+### 12.2 Amit a modelltől kérdezhetsz
+
+A modell a kérdés alapján maga választ eszközt:
+
+| Kérdés például | Eszköz |
+|---|---|
+| „Mutasd a fürdő páratartalmát az elmúlt 3 napban” | `plot` – grafikon képként |
+| „Küldd el CSV-ben a fogyasztást a múlt hétről” | `export_data` – CSV-fájl (Excelben megnyitható, `;` elválasztóval) |
+| „Összefügg a kinti hőmérséklet a nappaliéval?” | `correlate` – korreláció késleltetéssel, az ismert összefüggésekkel (`registry/relations.yaml`) összevetve |
+| „Melegebb volt ezen a héten, mint a múlt héten?” | `compare_periods` – két időszak átlaga, min/max |
+| „Volt valami szokatlan a héten?” | `detect_anomalies` – kiugró értékek, hirtelen ugrások, adatkimaradások |
+| „Milyen szenzorok vannak a hálóban?” | `find_sensors` |
+
+Sok szenzornál a bot a kérdés szavai alapján előszűri a szenzorlistát (legfeljebb 15 szenzor jut a modell elé), így a kis modell sem téved el.
+
+### 12.3 Riasztások és éjszakai elemzés
+
+- **Riasztás** (`ALERTS_ENABLED=true`, `ALERT_INTERVAL=300`): a bot 5 percenként megnézi azokat a szenzorokat, amelyeknek a `sensors.yaml`-ben küszöbe (`thresholds: warn_above / warn_below`) vagy várható adatgyakorisága (`availability: expected_interval`) van. Ha az érték a küszöbön kívül esik, vagy a szenzor az `expected_interval` háromszorosáig nem küld adatot, az adminok Telegram-üzenetet kapnak – egyszer a kezdetekor és egyszer a megszűnésekor. Ezt a kód figyeli, nem a modell.
+- **Éjszakai elemzés** (`NIGHTLY_AT=03:15`): az előző nap szenzoronkénti átlaga, minimuma, maximuma, az anomáliák és a lehetséges új összefüggések az adatbázisba kerülnek (`data/local_llm.db`). Megnézni a `/napi` paranccsal lehet; `NIGHTLY_REPORT=true` esetén az adminok reggel üzenetben is megkapják. Kézzel: `.venv/bin/python analytics.py 2026-12-09`.
+
+---
+
+## 13. Vezérlés: kapcsolható eszközök
+
+A vezérelhető eszközöket a `registry/actuators.yaml` írja le; a fájl elején minden mező magyarázata és két példa (Shelly-relé HTTP-n, Zigbee-termosztát MQTT-n) van. Üresen hagyva nincs vezérlés, és a modell nem is kapja meg a `device_control` eszközt.
+
+Egy kapcsolás menete:
+
+1. „Kapcsold ki a bojlert” → a modell meghívja a `device_control`-t;
+2. a bot ellenőrzi: létezik-e az eszköz és a művelet, tartományon belül van-e az érték (pl. 16–24 °C, 0,5-ös lépésben – a tartományon kívüli értéket **elutasítja, nem kerekíti**), van-e jogod hozzá (`roles`), nem lépted-e túl a `rate_limit`-et, nincs-e csendes időszak (`quiet_hours`);
+3. **Jóváhagy / Mégse** gomb jelenik meg; 60 másodpercig érvényes, és csak a kérő nyomhatja meg;
+4. jóváhagyás után a bot végrehajtja (HTTP-kérés vagy MQTT-üzenet), majd `verify_delay` múlva a `state_sensor`-ral ellenőrzi, hogy tényleg megtörtént-e;
+5. ha a műveletnek `max_duration`-je van (pl. locsoló: 30 perc), a bot időzítőt állít, és lejáratkor magától visszaállítja (`revert`) – újraindulás után is, mert az időzítők az adatbázisban vannak. `/stop_all` mindet azonnal visszaállítja.
+
+Minden kérés, jóváhagyás, elutasítás és végrehajtás naplózva van (`data/local_llm.db`, `audit` tábla):
+
+```bash
+sqlite3 ~/local_llm/data/local_llm.db "SELECT datetime(ts,'unixepoch','localtime'), status, actuator, action, params, coalesce(user_name, client_id), detail FROM audit ORDER BY ts DESC LIMIT 20"
+```
+
+(Az `sqlite3` parancs: `sudo apt install sqlite3`.)
+
+Szerepek: a `registry/tools.yaml` `users` részében adható meg, ki admin és ki sima felhasználó; ha üres, az `ALLOWED_USER_IDS` mindenkije admin.
+
+---
+
+## 14. REST API (Python-szkriptekhez)
+
+A gépek a modell nélkül, közvetlenül is lekérdezhetik a szenzoreszközöket, és ha kell, a modellt is kérdezhetik. A kliensek a `registry/tools.yaml` `api_clients` részében vannak felsorolva, mindegyik csak az `allow_tools`-ban megadott eszközöket hívhatja.
+
+1. Kulcs generálása és felvétele: `openssl rand -hex 32` → a bot `.env`-jébe `API_KEY_SCRIPTS=<kulcs>`, a `tools.yaml`-be a kliens `key_env: API_KEY_SCRIPTS` sorral (példa a fájlban).
+2. A `.env`-ben `API_ENABLED=true`; `API_HOST=127.0.0.1` esetén csak a Pi-ről érhető el, a helyi hálózatról `API_HOST=0.0.0.0` kell. Újraindítás: `sudo systemctl restart llm-bot`.
+
+```bash
+KEY=<kulcs>
+curl -s http://127.0.0.1:8080/v1/health
+# strukturált lekérdezés (modell nélkül, gyors)
+curl -s -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"tool": "get_latest", "args": {"sensors": ["haz.pi_cpu_homerseklet"]}}' http://127.0.0.1:8080/v1/query
+# CSV / grafikon fájlként
+curl -s -H "X-API-Key: $KEY" -H 'Content-Type: application/json' -o pi.csv \
+  -d '{"tool": "get_range", "args": {"sensors": ["haz.pi_cpu_homerseklet"], "start": "-7d"}, "format": "csv"}' http://127.0.0.1:8080/v1/query
+curl -s -H "X-API-Key: $KEY" -H 'Content-Type: application/json' -o pi.png \
+  -d '{"tool": "plot", "args": {"sensors": ["haz.pi_cpu_homerseklet"], "start": "-24h"}, "format": "png"}' http://127.0.0.1:8080/v1/query
+# kérdés a modellnek (lassú: a Pi-n 10–60 s)
+curl -s -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"question": "Milyen meleg volt tegnap a Pi?"}' http://127.0.0.1:8080/v1/ask
+```
+
+A gépi kérésre a bot nem kér gombos jóváhagyást: vezérelni csak az a kliens tud, amelyik az eszköz `machine_clients` listájában szerepel, vagy ha az eszköz `confirm: never`. A gépi kérések is naplózva vannak (`requests` tábla).
+
+---
+
+## 15. MQTT gépi csatorna (ESP32-höz)
+
+Kis eszközök (pl. egy ESP32-es kijelző az előszobában) MQTT-n kérdezhetnek: a `llm/req/<kliens>` topicra küldik a kérést, a választ a `llm/resp/<kliens>` topicon kapják. A Mosquitto ACL-je miatt minden kliens csak a saját topicjait éri el.
+
+1. Kliens felvétele a `registry/tools.yaml`-be (`transport: mqtt`, `mqtt_user` = a kliens neve, `format: compact`), és Mosquitto-felhasználó ugyanazzal a névvel: `sudo mosquitto_passwd /etc/mosquitto/passwd esp32_eloszoba`, `sudo systemctl reload mosquitto`.
+2. A `.env`-ben `MQTT_GATEWAY_ENABLED=true`, majd `sudo systemctl restart llm-bot`.
+
+```bash
+# válasz figyelése (egy másik terminálban)
+mosquitto_sub -u esp32_eloszoba -P '<jelszó>' -t llm/resp/esp32_eloszoba
+# kérés
+mosquitto_pub -u esp32_eloszoba -P '<jelszó>' -t llm/req/esp32_eloszoba \
+  -m '{"id": "a1", "tool": "get_latest", "args": {"sensor": "haz.pi_cpu_homerseklet"}}'
+```
+
+A `compact` válasz rövid (legfeljebb 1 KB), mikrovezérlőn is könnyen feldolgozható: `{"id":"a1","ok":1,"v":52.1,"u":"°C","t":1796740832}`. Modellnek szóló kérdés is küldhető (`{"id": "a2", "question": "…"}`): erre előbb azonnal `{"id":"a2","status":"pending"}` jön, a válasz később.
+
+---
+
+## 16. Hangüzenetek (whisper.cpp)
+
+A Telegram-hangüzenetet (legfeljebb 1 perc) a Pi helyben alakítja szöveggé: előbb visszaírja, mit értett (🎤 „…”), majd ugyanúgy válaszol, mint a beírt kérdésre.
+
+```bash
+sudo apt install -y ffmpeg cmake build-essential
+cd ~
+git clone https://github.com/ggml-org/whisper.cpp.git
+cd whisper.cpp
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j4
+sh ./models/download-ggml-model.sh base
+./build/bin/whisper-cli -m models/ggml-base.bin -l hu -f samples/jfk.wav     # próba
+```
+
+A `.env`-be:
+
+```
+WHISPER_CMD=/home/<felhasznalo>/whisper.cpp/build/bin/whisper-cli -m /home/<felhasznalo>/whisper.cpp/models/ggml-base.bin -l hu -nt -np -f {file}
+```
+
+A `base` modell (~150 MB) gyors és kevés memóriát használ; a `small` pontosabb magyarul, de többszörösen lassabb, és több memória kell hozzá az LLM mellett.
+
+---
+
+## 17. Modellek összehasonlítása (eval)
+
+Új modell vagy prompt-módosítás előtt érdemes lefuttatni a kérdéssort ([tests/eval_questions.yaml](tests/eval_questions.yaml)): 26 kérdés a teszt-registry szenzoraival, és megnézi, hogy a modell a helyes eszközt hívja-e a helyes paraméterekkel, és hogy a tiltott vezérlést (tartományon kívüli érték, ismeretlen eszköz) elutasítja-e. Az eszközök nem futnak le, így InfluxDB nem kell hozzá, csak Ollama.
+
+```bash
+.venv/bin/python eval.py
+```
+
+A modellek listája a kérdésfájl elején van; az eredmény a `benchmark_results/eval_<dátum>.md` fájlba kerül. Egy PC-s mérés (2026-12-10):
+
+| Modell | Helyes eszköz | Teljesen helyes (eszköz + paraméter) |
+|---|---|---|
+| qwen3:4b-instruct | 88% | 88% |
+| ministral-3:3b | 88% | 77% |
+| gemma4:e2b | 27% | 27% |
+
+---
+
+## 18. Következő lépések
+
+A [TERV.md](TERV.md) összes fázisa megvalósult. Ami még hátravan, az a valódi eszközökön múlik:
+1. a Zigbee2MQTT és az első Zigbee / ESP32 szenzorok bekötése (11. pont), és felvételük a `registry/sensors.yaml`-be;
+2. a valódi vezérelhető eszközök felvétele (`registry/actuators.yaml`, 13. pont), először `confirm: always`-szel;
+3. az eval időnkénti lefuttatása a valódi registryvel is, és új modellek kipróbálása.
