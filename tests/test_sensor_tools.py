@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import httpx
@@ -88,6 +89,16 @@ def test_align_start():
     assert st.align_start(t, timedelta(minutes=5)) == datetime(2026, 12, 1, 14, 15, tzinfo=TZ)
     assert st.align_start(t, timedelta(days=1)) == datetime(2026, 12, 1, tzinfo=TZ)
     assert st.align_start(t, timedelta(days=7)) == t
+
+
+def test_fmt_when():
+    tz = ZoneInfo("Europe/Budapest")
+    now = datetime(2026, 12, 10, 0, 30, tzinfo=tz)
+    assert st.fmt_when(datetime(2026, 12, 10, 0, 5, tzinfo=tz), now) == "ma 00:05"
+    # UTC-ben még előző nap, helyi időben már ma
+    assert st.fmt_when(datetime(2026, 12, 9, 23, 10, tzinfo=timezone.utc), now) == "ma 00:10"
+    assert st.fmt_when(datetime(2026, 12, 9, 8, 0, tzinfo=tz), now) == "tegnap 08:00"
+    assert st.fmt_when(datetime(2026, 12, 3, 8, 0, tzinfo=tz), now) == "2026-12-03 08:00"
 
 
 def test_fmt_age():

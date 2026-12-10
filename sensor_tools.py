@@ -211,6 +211,21 @@ def fmt_age(td: timedelta) -> str:
     return f"{round(s / 86400)} napja"
 
 
+def fmt_when(t: datetime, now: datetime) -> str:
+    """Időpont a mostanihoz képest: "ma 11:11", "tegnap 08:05", régebbi: "2026-12-03 08:05".
+
+    A mai és a tegnapi időpont szándékosan évszám nélküli: a kis modellek (pl. ministral-3:3b)
+    a kapott évszámot hajlamosak a tanítási idejük évére átírni.
+    """
+    t = t.astimezone(now.tzinfo)
+    days = (now.date() - t.date()).days
+    if days == 0:
+        return f"ma {t:%H:%M}"
+    if days == 1:
+        return f"tegnap {t:%H:%M}"
+    return f"{t:%Y-%m-%d %H:%M}"
+
+
 def _round(v: float | None) -> float | None:
     return None if v is None else round(v, 2 if abs(v) < 10 else 1)
 
@@ -270,7 +285,7 @@ async def get_latest(sensors=None) -> dict:
             return {**item, "status": "nincs adat az elmúlt 30 napban"}
         age = now - p.time
         item.update(value=_round(p.value), unit=s.unit,
-                    time=p.time.astimezone(tz).strftime("%Y-%m-%d %H:%M"), age=fmt_age(age))
+                    time=fmt_when(p.time, now), age=fmt_age(age))
         state = _state_text(s, p.value)
         if state:
             item["state"] = state
@@ -357,7 +372,7 @@ async def get_range(sensors=None, start: str | None = None, end: str | None = No
         fmt = "%H:%M" if t1 - t0 <= timedelta(days=1) else "%m-%d %H:%M"
 
         def tm(p: Point) -> str:
-            return p.time.astimezone(tz).strftime("%Y-%m-%d %H:%M")
+            return fmt_when(p.time, now)
 
         stats: dict = {"mean": _round(r.mean)}
         if r.min:
